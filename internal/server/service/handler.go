@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"drs/internal/config"
-	"drs/internal/monitoring"
-	"drs/internal/registry"
-	ulog "drs/internal/utils"
+	"docker-relay-service/internal/config"
+	"docker-relay-service/internal/monitoring"
+	"docker-relay-service/internal/registry"
+	ulog "docker-relay-service/internal/utils"
 )
 
 // Handler 服务处理器

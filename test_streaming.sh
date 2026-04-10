@@ -6,7 +6,7 @@
 set -e
 
 echo "========================================="
-echo "  DRS 流式传输功能测试"
+echo "  docker-relay-service 流式传输功能测试"
 echo "========================================="
 echo ""
 
@@ -41,16 +41,16 @@ test_fail() {
     echo ""
 }
 
-# 检查drs二进制文件
-test_case "检查drs可执行文件"
-if [ -f "./drs" ]; then
-    echo "  文件存在: ./drs"
-    FILE_SIZE=$(ls -lh ./drs | awk '{print $5}')
+# 检查docker-relay-service二进制文件
+test_case "检查docker-relay-service可执行文件"
+if [ -f "./docker-relay-service" ]; then
+    echo "  文件存在: ./docker-relay-service"
+    FILE_SIZE=$(ls -lh ./docker-relay-service | awk '{print $5}')
     echo "  文件大小: $FILE_SIZE"
     test_pass
 else
-    test_fail "drs可执行文件不存在，请先编译"
-    echo "  运行: go build -o drs ./cmd/server/main.go"
+    test_fail "docker-relay-service可执行文件不存在，请先编译"
+    echo "  运行: go build -o docker-relay-service ./cmd/server/main.go"
     exit 1
 fi
 
@@ -146,9 +146,9 @@ fi
 # 编译测试
 test_case "编译测试"
 echo "  正在编译..."
-if go build -o drs_test ./cmd/server/main.go 2>&1; then
+if go build -o docker-relay-service_test ./cmd/server/main.go 2>&1; then
     echo "  ✅ 编译成功"
-    rm -f drs_test
+    rm -f docker-relay-service_test
     test_pass
 else
     test_fail "编译失败"
@@ -181,7 +181,7 @@ if [ $FAILED_TESTS -eq 0 ]; then
     echo ""
     echo "下一步："
     echo "1. 启动服务测试："
-    echo "   ./drs --listen :5443 --admin :5003 --mirrors mirrors.txt"
+    echo "   ./docker-relay-service --listen :5443 --admin :5003 --mirrors mirrors.txt"
     echo ""
     echo "2. 配置Docker并测试下载："
     echo "   docker pull alpine:latest"

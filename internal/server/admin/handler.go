@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"drs/internal/monitoring"
-	"drs/internal/registry"
+	"docker-relay-service/internal/monitoring"
+	"docker-relay-service/internal/registry"
 )
 
 // Handler 管理端处理器

@@ -1,4 +1,4 @@
-module drs
+module docker-relay-service
 
 go 1.23.0
 

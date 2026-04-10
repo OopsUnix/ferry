@@ -1,4 +1,4 @@
-# HubPS - 多镜像并发下载器开发方案
+# docker-relay-service - 多镜像并发下载器开发方案
 
 ## 项目概述
 
@@ -108,7 +108,7 @@
 ## 项目结构
 
 ```
-hubps/
+docker-relay-service/
 ├── cmd/
 │   └── server/              # 主程序入口（轻量入口）
 ├── internal/

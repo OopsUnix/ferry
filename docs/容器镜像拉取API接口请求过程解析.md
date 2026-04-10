@@ -17,7 +17,7 @@
 ```
 registry-crs-huadong1.ctyun.cn/v2/
 ```
-这个请求都会得到有一个固定的响应码 401，同时响应头里面会包含有一个 
+这个请求都会得到有一个固定的响应码 401，同时响应头里面会包含有一个响应头Www-Authenticate，这个响应头中包含一个URL，这个URL会返回一个bearer token
 ```
 Www-Authenticate: Bearer realm="{协议}://registry-crs-huadong1.ctyun.cn/service/token",service="ctyun-container-registry"
 ```

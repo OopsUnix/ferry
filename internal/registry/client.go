@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"drs/internal/config"
-	ulog "drs/internal/utils"
+	"docker-relay-service/internal/config"
+	ulog "docker-relay-service/internal/utils"
 )
 
 type Client struct {

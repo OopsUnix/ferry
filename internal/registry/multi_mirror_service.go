@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	ulog "drs/internal/utils"
+	ulog "docker-relay-service/internal/utils"
 
 	"github.com/sirupsen/logrus"
 )

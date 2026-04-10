@@ -9,12 +9,12 @@ import (
 	"os"
 	"time"
 
-	"drs/internal/config"
-	"drs/internal/monitoring"
-	"drs/internal/registry"
-	"drs/internal/server/admin"
-	"drs/internal/server/service"
-	ulog "drs/internal/utils"
+	"docker-relay-service/internal/config"
+	"docker-relay-service/internal/monitoring"
+	"docker-relay-service/internal/registry"
+	"docker-relay-service/internal/server/admin"
+	"docker-relay-service/internal/server/service"
+	ulog "docker-relay-service/internal/utils"
 )
 
 func main() {
