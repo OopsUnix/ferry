@@ -107,14 +107,22 @@ func main() {
 		ulog.Info(fmt.Sprintf("使用默认基础镜源: %s", base))
 	}
 
-	// 执行镜源可用性检查（用于多镜源服务）
+	// 执行镜源可用性检查与测速（用于多镜源服务初始化性能数据）
+	type mirrorStats struct {
+		mirror   string
+		duration time.Duration
+		success  bool
+	}
+	var initialStats []mirrorStats
+
 	if *best && len(mirrors) > 1 {
-		ulog.Info(fmt.Sprintf("开始检查 %d 个镜源的可用性...", len(mirrors)))
+		ulog.Info(fmt.Sprintf("开始检查 %d 个镜源的可用性与响应速度...", len(mirrors)))
 
 		type result struct {
-			mirror string
-			code   int
-			err    error
+			mirror   string
+			code     int
+			duration time.Duration
+			err      error
 		}
 		if *workers <= 0 {
 			*workers = 1
@@ -126,9 +134,28 @@ func main() {
 			m := m
 			sem <- struct{}{}
 			go func() {
+				defer func() { <-sem }()
+				start := time.Now()
+				// 首先进行基础 Ping
 				code, err := client.PingV2(ctx, m)
-				results <- result{mirror: m, code: code, err: err}
-				<-sem
+				if err != nil || (code != 200 && code != 401) {
+					results <- result{mirror: m, code: code, err: err}
+					return
+				}
+
+				// 如果 Ping 成功，尝试拉取一个常用的 Manifest 进行真实测速
+				// 使用 library/alpine:latest 作为测试目标
+				benchCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				resp, _, berr := client.GetManifest(benchCtx, m, "library/alpine", "latest")
+				duration := time.Since(start)
+				if berr == nil && resp != nil {
+					resp.Body.Close()
+					results <- result{mirror: m, code: code, duration: duration, err: nil}
+				} else {
+					// 即使测速失败，只要 Ping 成功，也认为可用，但记录为失败或长延时
+					results <- result{mirror: m, code: code, duration: duration, err: berr}
+				}
 			}()
 		}
 
@@ -138,13 +165,18 @@ func main() {
 			available := r.err == nil && (r.code == 200 || r.code == 401)
 			if available {
 				availableCount++
-				ulog.Debug(fmt.Sprintf("镜源可用: %s (状态码: %d)", r.mirror, r.code))
+				ulog.Info(fmt.Sprintf("镜源可用且测速完成: %s (状态码: %d, 延迟: %v)", r.mirror, r.code, r.duration))
+				initialStats = append(initialStats, mirrorStats{
+					mirror:   r.mirror,
+					duration: r.duration,
+					success:  true,
+				})
 			} else {
-				ulog.Warn(fmt.Sprintf("镜源不可用: %s (错误: %v)", r.mirror, r.err))
+				ulog.Warn(fmt.Sprintf("镜源检测失败: %s (错误: %v)", r.mirror, r.err))
 			}
 		}
 
-		ulog.Info(fmt.Sprintf("镜源可用性检查完成: %d/%d 个镜源可用", availableCount, len(mirrors)))
+		ulog.Info(fmt.Sprintf("镜源初始化完成: %d/%d 个镜源可用", availableCount, len(mirrors)))
 		if availableCount == 0 {
 			ulog.Warn("警告: 没有检测到可用的镜源，服务可能无法正常工作")
 		}
@@ -155,6 +187,11 @@ func main() {
 
 	// 创建处理器
 	serviceHandler := service.NewHandler(client, base, stats, *accel, cfg.HubMirror.MaxConnPerMirror, cfg.GetChunkSizeInBytes())
+
+	// 注入初始测速数据
+	for _, s := range initialStats {
+		serviceHandler.InjectMirrorStats(s.mirror, s.duration, s.success)
+	}
 
 	// 获取多镜源服务实例（如果已初始化）
 	multiMirrorSvc := serviceHandler.GetMultiMirrorService()

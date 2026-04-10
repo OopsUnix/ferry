@@ -77,13 +77,15 @@ type MirrorBalancer struct {
 
 // MirrorPerformance 镜源性能统计
 type MirrorPerformance struct {
-	URL           string        `json:"url"`           // 镜源URL
-	TotalRequests int64         `json:"totalRequests"` // 总请求数
-	SuccessCount  int64         `json:"successCount"`  // 成功次数
-	FailureCount  int64         `json:"failureCount"`  // 失败次数
-	AvgDuration   time.Duration `json:"avgDuration"`   // 平均响应时间
-	LastUsed      time.Time     `json:"lastUsed"`      // 最后使用时间
-	Weight        float64       `json:"weight"`        // 权重分数
+	URL                 string        `json:"url"`                 // 镜源URL
+	TotalRequests       int64         `json:"totalRequests"`       // 总请求数
+	SuccessCount        int64         `json:"successCount"`        // 成功次数
+	FailureCount        int64         `json:"failureCount"`        // 失败次数
+	ConsecutiveFailures int           `json:"consecutiveFailures"` // 连续失败次数
+	DisabledUntil       time.Time     `json:"disabledUntil"`       // 禁用截止时间
+	AvgDuration         time.Duration `json:"avgDuration"`         // 平均响应时间
+	LastUsed            time.Time     `json:"lastUsed"`            // 最后使用时间
+	Weight              float64       `json:"weight"`              // 权重分数
 }
 
 // BlobChunkDownloader Blob分片下载器
@@ -101,13 +103,15 @@ func NewMirrorBalancer(mirrors []string) *MirrorBalancer {
 
 	for _, mirror := range mirrors {
 		performance[mirror] = &MirrorPerformance{
-			URL:           mirror,
-			TotalRequests: 0,
-			SuccessCount:  0,
-			FailureCount:  0,
-			AvgDuration:   0,
-			LastUsed:      time.Time{},
-			Weight:        1.0, // 初始权重
+			URL:                 mirror,
+			TotalRequests:       0,
+			SuccessCount:        0,
+			FailureCount:        0,
+			ConsecutiveFailures: 0,
+			DisabledUntil:       time.Time{},
+			AvgDuration:         0,
+			LastUsed:            time.Time{},
+			Weight:              1.0, // 初始权重
 		}
 	}
 
@@ -132,8 +136,28 @@ func (mb *MirrorBalancer) UpdateMirrorStats(mirrorURL string, duration time.Dura
 
 	if success {
 		perf.SuccessCount++
+		// 成功时重置连续失败计数和禁用状态
+		if perf.ConsecutiveFailures > 0 {
+			ulog.Info("镜源恢复成功", logrus.Fields{
+				"mirrorURL":           mirrorURL,
+				"consecutiveFailures": perf.ConsecutiveFailures,
+			})
+		}
+		perf.ConsecutiveFailures = 0
+		perf.DisabledUntil = time.Time{}
 	} else {
 		perf.FailureCount++
+		perf.ConsecutiveFailures++
+
+		// 连续失败 5 次触发熔断
+		if perf.ConsecutiveFailures >= 5 {
+			perf.DisabledUntil = time.Now().Add(24 * time.Hour)
+			ulog.Warn("镜源由于连续失败被熔断禁用", logrus.Fields{
+				"mirrorURL":           mirrorURL,
+				"consecutiveFailures": perf.ConsecutiveFailures,
+				"disabledUntil":       perf.DisabledUntil.Format(time.RFC3339),
+			})
+		}
 	}
 
 	// 更新平均响应时间 (指数移动平均)
@@ -158,6 +182,8 @@ func (mb *MirrorBalancer) SelectBestMirror() string {
 		return ""
 	}
 
+	now := time.Now()
+
 	// 按权重排序选择最佳镜源
 	type mirrorWeight struct {
 		url    string
@@ -165,12 +191,34 @@ func (mb *MirrorBalancer) SelectBestMirror() string {
 	}
 
 	weights := make([]mirrorWeight, 0, len(mb.mirrors))
+	disabledCount := 0
+
 	for _, mirror := range mb.mirrors {
 		if perf, exists := mb.performance[mirror]; exists {
+			// 检查是否在禁用期
+			if !perf.DisabledUntil.IsZero() && now.Before(perf.DisabledUntil) {
+				disabledCount++
+				continue
+			}
 			weights = append(weights, mirrorWeight{
 				url:    mirror,
 				weight: perf.Weight,
 			})
+		}
+	}
+
+	// 如果所有源都被熔断了，作为兜底，尝试权重最高的一个源
+	if len(weights) == 0 && disabledCount > 0 {
+		ulog.Warn("所有可用镜源均已熔断，尝试使用历史权重最高的源作为兜底", logrus.Fields{
+			"disabledCount": disabledCount,
+		})
+		for _, mirror := range mb.mirrors {
+			if perf, exists := mb.performance[mirror]; exists {
+				weights = append(weights, mirrorWeight{
+					url:    mirror,
+					weight: perf.Weight,
+				})
+			}
 		}
 	}
 
@@ -240,17 +288,50 @@ func NewBlobChunkDownloaderWithPool(mirrors []string, connectionPool *MirrorConn
 	}
 }
 
+// calculateDynamicChunkSize 根据Blob大小动态计算分片大小
+func (bcd *BlobChunkDownloader) calculateDynamicChunkSize(blobSize int64) int64 {
+	// 如果文件小于 8MB，不进行分片（返回文件总大小）
+	if blobSize < 8*1024*1024 {
+		return blobSize
+	}
+
+	// 目标并发度：镜源数量 * 2 (每个镜源承担2个并发请求)
+	targetConcurrency := int64(len(bcd.mirrors) * 2)
+	if targetConcurrency == 0 {
+		targetConcurrency = 1
+	}
+
+	// 计算建议的分片大小
+	suggestedSize := blobSize / targetConcurrency
+
+	// 限制分片大小在 2MB 到 32MB 之间
+	minSize := int64(2 * 1024 * 1024)
+	maxSize := int64(32 * 1024 * 1024)
+
+	if suggestedSize < minSize {
+		return minSize
+	}
+	if suggestedSize > maxSize {
+		return maxSize
+	}
+
+	return suggestedSize
+}
+
 // CalculateBlobChunks 计算Blob分片策略
 func (bcd *BlobChunkDownloader) CalculateBlobChunks(blobSize int64) BlobChunkStrategy {
-	chunkCount := int((blobSize + bcd.chunkSize - 1) / bcd.chunkSize) // 向上取整
+	// 动态计算本次下载的分片大小
+	chunkSize := bcd.calculateDynamicChunkSize(blobSize)
+
+	chunkCount := int((blobSize + chunkSize - 1) / chunkSize) // 向上取整
 	chunks := make([]BlobChunk, chunkCount)
 
-	// 判断是否需要分片（不在这里输出日志，由调用方统一输出）
-	needChunking := blobSize > bcd.chunkSize
+	// 判断是否需要分片
+	needChunking := chunkCount > 1
 
 	for i := 0; i < chunkCount; i++ {
-		start := int64(i) * bcd.chunkSize
-		end := start + bcd.chunkSize - 1
+		start := int64(i) * chunkSize
+		end := start + chunkSize - 1
 		if end >= blobSize {
 			end = blobSize - 1
 		}
@@ -281,7 +362,7 @@ func (bcd *BlobChunkDownloader) CalculateBlobChunks(blobSize int64) BlobChunkStr
 
 	return BlobChunkStrategy{
 		BlobSize:   blobSize,
-		ChunkSize:  bcd.chunkSize,
+		ChunkSize:  chunkSize,
 		ChunkCount: chunkCount,
 		Chunks:     chunks,
 	}
@@ -992,6 +1073,11 @@ func (bcd *BlobChunkDownloader) downloadChunk(
 		MirrorURL: task.MirrorURL,
 		Size:      int64(len(data)),
 	}
+}
+
+// UpdateMirrorStats 公开负载均衡器的统计更新方法
+func (bcd *BlobChunkDownloader) UpdateMirrorStats(mirrorURL string, duration time.Duration, success bool) {
+	bcd.balancer.UpdateMirrorStats(mirrorURL, duration, success)
 }
 
 // GetBalancerStats 获取负载均衡器统计信息

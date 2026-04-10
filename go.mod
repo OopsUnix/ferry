@@ -2,8 +2,6 @@ module docker-relay-service
 
 go 1.23.0
 
-toolchain go1.24.9
-
 require (
 	github.com/sirupsen/logrus v1.9.3
 	github.com/spf13/viper v1.21.0

@@ -962,6 +962,13 @@ type ImageDownloadResult struct {
 	Error        error             `json:"error,omitempty"`
 }
 
+// UpdateMirrorStats 更新镜源性能统计数据（公开方法，供外部初始化或手动更新）
+func (mms *MultiMirrorService) UpdateMirrorStats(mirrorURL string, duration time.Duration, success bool) {
+	if mms.blobDownloader != nil {
+		mms.blobDownloader.UpdateMirrorStats(mirrorURL, duration, success)
+	}
+}
+
 // GetStats 获取服务统计信息
 func (mms *MultiMirrorService) GetStats() *ServiceStats {
 	mms.stats.mu.RLock()

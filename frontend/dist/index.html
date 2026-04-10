@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Docker Relay Service - 实时监控</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/inter-ui/3.19.3/inter.css">
+    <style>
+        body { font-family: 'Inter', system-ui, -apple-system, sans-serif; background-color: #f8fafc; color: #0f172a; }
+        .code-block { background: #1e293b; border-radius: 8px; overflow: hidden; }
+        .mac-dots { display: flex; gap: 6px; padding: 12px; background: #334155; }
+        .dot { width: 12px; height: 12px; border-radius: 50%; }
+        .dot-red { background: #ff5f56; }
+        .dot-yellow { background: #ffbd2e; }
+        .dot-green { background: #27c93f; }
+        pre { padding: 16px; color: #e2e8f0; font-family: 'ui-monospace', monospace; font-size: 13px; line-height: 1.6; overflow-x: auto; }
+        .tab-active { border-bottom: 2px solid #4f46e5; color: #4f46e5; font-weight: 600; }
+        .status-pulse { position: relative; display: inline-flex; width: 8px; height: 8px; border-radius: 50%; }
+    </style>
+</head>
+<body class="antialiased">
+    <div class="max-w-6xl mx-auto px-4 py-12">
+        <!-- 描述区域 -->
+        <header class="text-center mb-16">
+            <h1 class="text-4xl font-extrabold tracking-tight text-slate-900 mb-4">Docker Relay Service</h1>
+            <p class="text-lg text-slate-600 max-w-2xl mx-auto">高性能多镜源并发分片下载中继，实现秒级镜像拉取体验。</p>
+        </header>
+
+        <!-- 统计区域 -->
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-12">
+            <div class="bg-white p-6 rounded-xl border border-slate-200 shadow-sm">
+                <p class="text-sm font-medium text-slate-500 mb-1">总镜像源</p>
+                <h3 id="stat-total" class="text-3xl font-bold text-slate-900">--</h3>
+            </div>
+            <div class="bg-white p-6 rounded-xl border border-slate-200 shadow-sm">
+                <p class="text-sm font-medium text-slate-500 mb-1">可用镜源</p>
+                <h3 id="stat-healthy" class="text-3xl font-bold text-indigo-600">--</h3>
+            </div>
+            <div class="bg-white p-6 rounded-xl border border-slate-200 shadow-sm">
+                <p class="text-sm font-medium text-slate-500 mb-1">实时下载速度</p>
+                <h3 id="stat-speed" class="text-3xl font-bold text-emerald-600">--</h3>
+            </div>
+            <div class="bg-white p-6 rounded-xl border border-slate-200 shadow-sm">
+                <p class="text-sm font-medium text-slate-500 mb-1">总计加速流量</p>
+                <h3 id="stat-traffic" class="text-3xl font-bold text-slate-900">--</h3>
+            </div>
+        </div>
+
+        <!-- 配置指南区域 -->
+        <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden mb-12">
+            <div class="px-8 py-6 border-bottom border-slate-100">
+                <h2 class="text-xl font-bold text-slate-900">Docker 加速配置指南</h2>
+                <p class="text-slate-500 text-sm mt-1">请选择对应的场景获取配置命令</p>
+            </div>
+            
+            <!-- Tabs -->
+            <div class="flex border-b border-slate-100 px-8 gap-8">
+                <button onclick="switchTab('test')" id="tab-test" class="tab-btn py-4 text-sm transition-all tab-active">测试拉取</button>
+                <button onclick="switchTab('config')" id="tab-config" class="tab-btn py-4 text-sm transition-all text-slate-500 hover:text-slate-700">配置加速地址</button>
+                <button onclick="switchTab('docker')" id="tab-docker" class="tab-btn py-4 text-sm transition-all text-slate-500 hover:text-slate-700">拉取 docker.io 镜像</button>
+                <button onclick="switchTab('ghcr')" id="tab-ghcr" class="tab-btn py-4 text-sm transition-all text-slate-500 hover:text-slate-700">拉取 ghcr.io 镜像</button>
+            </div>
+
+            <!-- Tab Content -->
+            <div class="p-8">
+                <div id="content-test" class="tab-content">
+                    <p class="text-slate-700 text-sm mb-4">通过命令行直接指定 Registry 地址进行测试拉取：</p>
+                    <div class="code-block">
+                        <div class="mac-dots"><div class="dot dot-red"></div><div class="dot dot-yellow"></div><div class="dot dot-green"></div></div>
+                        <pre>docker pull <span id="server-host">localhost:8080</span>/library/alpine:latest</pre>
+                    </div>
+                </div>
+                <div id="content-config" class="tab-content hidden">
+                    <p class="text-slate-700 text-sm mb-4">修改 Docker 配置文件 <code class="bg-slate-100 px-1 rounded">/etc/docker/daemon.json</code>：</p>
+                    <div class="code-block">
+                        <div class="mac-dots"><div class="dot dot-red"></div><div class="dot dot-yellow"></div><div class="dot dot-green"></div></div>
+                        <pre>{
+  "registry-mirrors": ["http://<span id="server-host-2">localhost:8080</span>"]
+}</pre>
+                    </div>
+                </div>
+                <div id="content-docker" class="tab-content hidden">
+                    <p class="text-slate-700 text-sm mb-4">配置生效后，直接像平常一样拉取即可享受多镜源加速：</p>
+                    <div class="code-block">
+                        <div class="mac-dots"><div class="dot dot-red"></div><div class="dot dot-yellow"></div><div class="dot dot-green"></div></div>
+                        <pre>docker pull nginx:latest</pre>
+                    </div>
+                </div>
+                <div id="content-ghcr" class="tab-content hidden">
+                    <p class="text-slate-700 text-sm mb-4">对于 GitHub 容器镜像，请使用完整路径：</p>
+                    <div class="code-block">
+                        <div class="mac-dots"><div class="dot dot-red"></div><div class="dot dot-yellow"></div><div class="dot dot-green"></div></div>
+                        <pre>docker pull <span id="server-host-3">localhost:8080</span>/ghcr.io/username/repo:tag</pre>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 镜像源列表区域 -->
+        <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-8 py-6 border-b border-slate-100 flex justify-between items-center">
+                <h2 class="text-xl font-bold text-slate-900">镜像源实时状态</h2>
+                <span class="text-xs font-medium text-slate-400 uppercase tracking-wider">每 2 秒更新一次</span>
+            </div>
+            <table class="w-full text-left border-collapse">
+                <thead>
+                    <tr class="bg-slate-50 border-b border-slate-100">
+                        <th class="px-8 py-4 text-xs font-semibold text-slate-500 uppercase tracking-wider">状态</th>
+                        <th class="px-8 py-4 text-xs font-semibold text-slate-500 uppercase tracking-wider">镜像源地址</th>
+                        <th class="px-8 py-4 text-xs font-semibold text-slate-500 uppercase tracking-wider text-right">实时速率</th>
+                        <th class="px-8 py-4 text-xs font-semibold text-slate-500 uppercase tracking-wider text-right">累计下载</th>
+                    </tr>
+                </thead>
+                <tbody id="mirror-list" class="divide-y divide-slate-100">
+                    <!-- 动态加载内容 -->
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <script>
+        function switchTab(tab) {
+            document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('tab-active', 'text-slate-500'));
+            document.querySelectorAll('.tab-content').forEach(content => content.classList.add('hidden'));
+            document.getElementById('tab-' + tab).classList.add('tab-active');
+            document.getElementById('content-' + tab).classList.remove('hidden');
+        }
+
+        async function updateStats() {
+            try {
+                const response = await fetch('/stats');
+                const data = await response.json();
+                
+                // 更新统计卡片
+                const s = data.service || {};
+                const m = data.downloader || {};
+                const c = data.cache || {};
+
+                const mirrors = Object.values(m);
+                const total = mirrors.length;
+                const healthy = mirrors.filter(p => !p.disabledUntil || new Date(p.disabledUntil) < new Date()).length;
+
+                document.getElementById('stat-total').innerText = total;
+                document.getElementById('stat-healthy').innerText = healthy;
+                document.getElementById('stat-speed').innerText = (s.average_speed || 0).toFixed(2) + ' MB/s';
+                document.getElementById('stat-traffic').innerText = formatBytes(s.total_downloaded || 0);
+
+                // 更新镜像列表
+                const list = document.getElementById('mirror-list');
+                list.innerHTML = mirrors.map(mirror => `
+                    <tr class="hover:bg-slate-50 transition-colors">
+                        <td class="px-8 py-4">
+                            ${getStatusTag(mirror)}
+                        </td>
+                        <td class="px-8 py-4 font-mono text-sm text-slate-600">${mirror.url}</td>
+                        <td class="px-8 py-4 text-right font-medium text-emerald-600">${formatSpeed(mirror)}</td>
+                        <td class="px-8 py-4 text-right text-slate-500">${formatBytes(mirror.totalDownloaded || 0)}</td>
+                    </tr>
+                `).join('');
+
+            } catch (e) {
+                console.error('Fetch stats failed', e);
+            }
+        }
+
+        function getStatusTag(m) {
+            const isDisabled = m.disabledUntil && new Date(m.disabledUntil) > new Date();
+            if (isDisabled) {
+                return `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-red-100 text-red-800">
+                    <span class="status-pulse bg-red-400 mr-2"></span> 熔断中
+                </span>`;
+            }
+            return `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-100 text-emerald-800">
+                <span class="status-pulse bg-emerald-400 mr-2"></span> 活跃
+            </span>`;
+        }
+
+        function formatSpeed(m) {
+            if (!m.avgDuration) return '0.00 MB/s';
+            const speed = (m.weight / 100).toFixed(2); // 简化计算演示
+            return speed + ' MB/s';
+        }
+
+        function formatBytes(bytes) {
+            if (bytes === 0) return '0 B';
+            const k = 1024;
+            const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
+            const i = Math.floor(Math.log(bytes) / Math.log(k));
+            return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+        }
+
+        // 初始化
+        setInterval(updateStats, 2000);
+        updateStats();
+
+        // 获取当前 Host 填充配置指南
+        const host = window.location.host;
+        document.getElementById('server-host').innerText = host;
+        document.getElementById('server-host-2').innerText = host;
+        document.getElementById('server-host-3').innerText = host;
+    </script>
+</body>
+</html>

@@ -133,6 +133,13 @@ func (h *Handler) loadMirrorURLs() ([]string, error) {
 	return uniqueURLs, nil
 }
 
+// InjectMirrorStats 向多镜源服务注入初始性能统计数据（供启动测速使用）
+func (h *Handler) InjectMirrorStats(mirror string, duration time.Duration, success bool) {
+	if h.useMultiMirror && h.multiMirrorSvc != nil {
+		h.multiMirrorSvc.UpdateMirrorStats(mirror, duration, success)
+	}
+}
+
 // SetupRoutes 设置服务路由
 func (h *Handler) SetupRoutes() *http.ServeMux {
 	mux := http.NewServeMux()
