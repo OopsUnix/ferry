@@ -31,9 +31,18 @@ type ServerConfig struct {
 	
 	// 监听端口
 	Port int `mapstructure:"port" yaml:"port" json:"port"`
-	
-	// 管理端口
-	AdminPort int `mapstructure:"admin_port" yaml:"admin_port" json:"admin_port"`
+
+	// 服务域名
+	Domain string `mapstructure:"domain" yaml:"domain" json:"domain"`
+
+	// 证书目录
+	CertDir string `mapstructure:"cert_dir" yaml:"cert_dir" json:"cert_dir"`
+
+	// 证书文件路径
+	CertFile string `mapstructure:"cert_file" yaml:"cert_file" json:"cert_file"`
+
+	// 私钥文件路径
+	KeyFile string `mapstructure:"key_file" yaml:"key_file" json:"key_file"`
 }
 
 // LogConfig 日志配置
@@ -94,9 +103,11 @@ type HubMirrorConfig struct {
 func DefaultConfig() *Config {
 	return &Config{
 		Server: ServerConfig{
-			Host:      "0.0.0.0",
-			Port:      8080,
-			AdminPort: 8081,
+			Host:    "0.0.0.0",
+			Port:    8080,
+			CertDir:  "./cert",
+			CertFile: "server.crt",
+			KeyFile:  "server.key",
 		},
 		Log: LogConfig{
 			Level: "info",
@@ -177,14 +188,16 @@ func Load(configPath string) (*Config, error) {
 	
 	return config, nil
 }
-
 // bindEnvVars 绑定环境变量
 func bindEnvVars(v *viper.Viper) {
 	// 服务器配置
 	v.BindEnv("server.host", "HUBPS_SERVER_HOST")
 	v.BindEnv("server.port", "HUBPS_SERVER_PORT")
-	v.BindEnv("server.admin_port", "HUBPS_SERVER_ADMIN_PORT")
-	
+	v.BindEnv("server.domain", "HUBPS_SERVER_DOMAIN")
+	v.BindEnv("server.cert_dir", "HUBPS_SERVER_CERT_DIR")
+	v.BindEnv("server.cert_file", "HUBPS_SERVER_CERT_FILE")
+	v.BindEnv("server.key_file", "HUBPS_SERVER_KEY_FILE")
+
 	// 日志配置
 	v.BindEnv("log.level", "HUBPS_LOG_LEVEL")
 	v.BindEnv("log.file", "HUBPS_LOG_FILE")
@@ -211,9 +224,6 @@ func (c *Config) Validate() error {
 	// 验证服务器配置
 	if c.Server.Port <= 0 || c.Server.Port > 65535 {
 		return fmt.Errorf("无效的服务器端口: %d", c.Server.Port)
-	}
-	if c.Server.AdminPort <= 0 || c.Server.AdminPort > 65535 {
-		return fmt.Errorf("无效的管理端口: %d", c.Server.AdminPort)
 	}
 	
 	// 验证日志配置

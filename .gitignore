@@ -9,5 +9,8 @@
 
 build/
 cache/
+cert
 test/
 log/
+
+config.yaml

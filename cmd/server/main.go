@@ -1,12 +1,15 @@
 package main
 
 import (
-	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"flag"
 	"fmt"
-	"io"
+	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"docker-relay-service/internal/config"
@@ -15,273 +18,254 @@ import (
 	"docker-relay-service/internal/server/admin"
 	"docker-relay-service/internal/server/service"
 	ulog "docker-relay-service/internal/utils"
+
+	"gopkg.in/yaml.v3"
 )
+
+// runStartupCheck 运行启动检查
+func runStartupCheck(configPath string) error {
+	if _, err := os.Stat(configPath); os.IsNotExist(err) {
+		fmt.Println("检测到配置文件不存在，正在生成模板...")
+		defaultCfg := config.DefaultConfig()
+		data, err := yaml.Marshal(defaultCfg)
+		if err != nil {
+			return err
+		}
+		os.WriteFile(configPath, data, 0644)
+		os.MkdirAll("./cert", 0755)
+		fmt.Println("已生成 config.yaml 和 cert/ 目录，请配置域名和证书后重启。")
+		os.Exit(0)
+	}
+	return nil
+}
+
+// validateCert 校验 SSL 证书与域名是否匹配
+func validateCert(domain, certPath, keyPath string) error {
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return err
+	}
+	x509Cert, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return err
+	}
+	return x509Cert.VerifyHostname(domain)
+}
 
 func main() {
 	var (
-		configPath  = flag.String("config", "", "path to configuration file")
-		listenAddr  = flag.String("listen", "", "service listen address for /v2/ routes (overrides config)")
-		adminAddr   = flag.String("admin", "", "admin UI listen address (overrides config)")
+		configPath  = flag.String("config", "config.yaml", "path to configuration file")
+		domain      = flag.String("domain", "", "service domain")
+		listenAddr  = flag.String("listen", "", "service listen address")
 		mirrorsPath = flag.String("mirrors", "./mirrors.txt", "path to mirrors.txt")
-		timeout     = flag.Duration("timeout", 0, "upstream request timeout (overrides config)")
-		workers     = flag.Int("workers", 6, "concurrency for initial health scan")
-		best        = flag.Bool("best", true, "check mirror availability on startup (for multi-mirror service)")
-		mirror      = flag.String("mirror", "", "use specific base mirror if set")
-		accel       = flag.Bool("accelerate", true, "enable server-side concurrent blob download when client does not request Range")
+		accel       = flag.Bool("accelerate", true, "enable server-side acceleration")
 	)
+	// 忽略不再使用的参数以通过编译
+	flag.Duration("timeout", 0, "unused")
+	flag.Int("workers", 6, "unused")
+	flag.Bool("best", true, "unused")
+	flag.String("mirror", "", "unused")
+
 	flag.Parse()
 
-	// 初始化全局配置
+	runStartupCheck(*configPath)
+
 	if err := config.InitGlobalConfig(*configPath); err != nil {
 		fmt.Printf("配置初始化失败: %v\n", err)
 		os.Exit(1)
 	}
-
 	cfg := config.GetGlobalConfig()
 
-	// 命令行参数覆盖配置文件
+	if *domain != "" {
+		cfg.Server.Domain = *domain
+	}
 	if *listenAddr == "" {
 		*listenAddr = fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 	}
-	if *adminAddr == "" {
-		*adminAddr = fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.AdminPort)
-	}
-	if *timeout > 0 {
-		cfg.Download.Timeout = int(timeout.Seconds())
+
+	isHTTPS := false
+	var certPath, keyPath string
+	if cfg.Server.Domain != "" {
+		certPath = filepath.Join(cfg.Server.CertDir, cfg.Server.CertFile)
+		keyPath = filepath.Join(cfg.Server.CertDir, cfg.Server.KeyFile)
+		if err := validateCert(cfg.Server.Domain, certPath, keyPath); err != nil {
+			fmt.Printf("SSL 证书校验失败: %v\n", err)
+			os.Exit(1)
+		}
+		isHTTPS = true
+		ulog.Info(fmt.Sprintf("SSL 校验成功，以 HTTPS 模式启动 (域名: %s)", cfg.Server.Domain))
 	}
 
-	// 初始化日志系统
-	logConfig := ulog.LogConfig{
-		Level: cfg.Log.Level,
-		File:  cfg.Log.File,
-	}
-	if err := ulog.InitLoggerWithConfig(logConfig); err != nil {
-		fmt.Printf("日志系统初始化失败: %v\n", err)
-		os.Exit(1)
-	}
+	ulog.InitLoggerWithConfig(ulog.LogConfig{Level: cfg.Log.Level, File: cfg.Log.File})
 
-	// 初始化镜源列表
+	// 镜源初始化
 	if cfg.HubMirror.Enabled {
-		if err := config.InitMirrorPool(&cfg.HubMirror); err != nil {
-			ulog.Fatal(fmt.Sprintf("镜源列表初始化失败: %v", err))
-		}
-
-		// 检查镜源池是否健康
-		if !config.GlobalMirrorPool.IsHealthy() {
-			ulog.Fatal("镜源列表不健康，没有可用的镜源")
-		}
-
-		ulog.Info(fmt.Sprintf("镜源列表初始化成功，成功加载 %d 个镜源",
-			config.GlobalMirrorPool.Count()))
+		config.InitMirrorPool(&cfg.HubMirror)
 	}
-
-	// 获取镜源列表
-	var mirrors []string
-	if cfg.HubMirror.Enabled && config.GlobalMirrorPool != nil {
-		mirrors = config.GlobalMirrorPool.GetMirrors()
-	} else {
-		// 回退到传统方式加载镜源
-		var err error
-		mirrors, err = config.LoadMirrors(*mirrorsPath)
-		if err != nil || len(mirrors) == 0 {
-			ulog.Fatal(fmt.Sprintf("failed to load mirrors: %v", err))
-		}
+	mirrors, _ := config.LoadMirrors(*mirrorsPath)
+	if len(mirrors) == 0 {
+		mirrors = []string{"https://registry-1.docker.io"}
 	}
-
-	// 使用配置文件中的timeout值，如果命令行指定了则使用命令行的值
-	timeoutDuration := time.Duration(cfg.Download.Timeout) * time.Second
-	if *timeout > 0 {
-		timeoutDuration = *timeout
-	}
-
-	client := registry.NewWithTimeout(timeoutDuration)
-	ctx, cancel := context.WithTimeout(context.Background(), timeoutDuration)
-	defer cancel()
-
-	// 确定基础镜源（用于兼容性，实际多镜源服务会使用所有可用镜源）
 	base := mirrors[0]
-	if *mirror != "" {
-		base = *mirror
-		ulog.Info(fmt.Sprintf("使用指定的基础镜源: %s", base))
-	} else {
-		ulog.Info(fmt.Sprintf("使用默认基础镜源: %s", base))
-	}
 
-	// 执行镜源可用性检查与测速（用于多镜源服务初始化性能数据）
-	type mirrorStats struct {
-		mirror   string
-		duration time.Duration
-		success  bool
-	}
-	var initialStats []mirrorStats
-
-	if *best && len(mirrors) > 1 {
-		ulog.Info(fmt.Sprintf("开始检查 %d 个镜源的可用性与响应速度...", len(mirrors)))
-
-		type result struct {
-			mirror   string
-			code     int
-			duration time.Duration
-			err      error
-		}
-		if *workers <= 0 {
-			*workers = 1
-		}
-		sem := make(chan struct{}, *workers)
-		results := make(chan result, len(mirrors))
-
-		for _, m := range mirrors {
-			m := m
-			sem <- struct{}{}
-			go func() {
-				defer func() { <-sem }()
-				start := time.Now()
-				// 首先进行基础 Ping
-				code, err := client.PingV2(ctx, m)
-				if err != nil || (code != 200 && code != 401) {
-					results <- result{mirror: m, code: code, err: err}
-					return
-				}
-
-				// 如果 Ping 成功，尝试拉取一个常用的 Manifest 进行真实测速
-				// 使用 library/alpine:latest 作为测试目标
-				benchCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				resp, _, berr := client.GetManifest(benchCtx, m, "library/alpine", "latest")
-				duration := time.Since(start)
-				if berr == nil && resp != nil {
-					resp.Body.Close()
-					results <- result{mirror: m, code: code, duration: duration, err: nil}
-				} else {
-					// 即使测速失败，只要 Ping 成功，也认为可用，但记录为失败或长延时
-					results <- result{mirror: m, code: code, duration: duration, err: berr}
-				}
-			}()
-		}
-
-		availableCount := 0
-		for i := 0; i < len(mirrors); i++ {
-			r := <-results
-			available := r.err == nil && (r.code == 200 || r.code == 401)
-			if available {
-				availableCount++
-				ulog.Info(fmt.Sprintf("镜源可用且测速完成: %s (状态码: %d, 延迟: %v)", r.mirror, r.code, r.duration))
-				initialStats = append(initialStats, mirrorStats{
-					mirror:   r.mirror,
-					duration: r.duration,
-					success:  true,
-				})
-			} else {
-				ulog.Warn(fmt.Sprintf("镜源检测失败: %s (错误: %v)", r.mirror, r.err))
-			}
-		}
-
-		ulog.Info(fmt.Sprintf("镜源初始化完成: %d/%d 个镜源可用", availableCount, len(mirrors)))
-		if availableCount == 0 {
-			ulog.Warn("警告: 没有检测到可用的镜源，服务可能无法正常工作")
-		}
-	}
-
-	// Stats collector
+	client := registry.NewWithTimeout(30 * time.Second)
 	stats := monitoring.NewStatsCollector()
 
-	// 创建处理器
+	// 处理器初始化
 	serviceHandler := service.NewHandler(client, base, stats, *accel, cfg.HubMirror.MaxConnPerMirror, cfg.GetChunkSizeInBytes())
+	serviceHandler.IsHTTPS = isHTTPS
 
-	// 注入初始测速数据
-	for _, s := range initialStats {
-		serviceHandler.InjectMirrorStats(s.mirror, s.duration, s.success)
-	}
-
-	// 获取多镜源服务实例（如果已初始化）
 	multiMirrorSvc := serviceHandler.GetMultiMirrorService()
-
 	adminHandler := admin.NewHandler(stats, base, *listenAddr, multiMirrorSvc)
 
-	// 设置服务路由
-	svcMux := http.NewServeMux()
+	// 统一路由
+	finalMux := http.NewServeMux()
+	finalMux.Handle("/v2/", serviceHandler.SetupRoutes())
+	finalMux.Handle("/", adminHandler.SetupRoutes())
 
-	// 添加主要服务路由（包含认证功能）
-	serviceMux := serviceHandler.SetupRoutes()
-	svcMux.Handle("/v2/", serviceMux)
+	// 自定义请求日志包装
+	handler := logRequests(finalMux)
 
-	svc := &http.Server{Addr: *listenAddr, Handler: logRequests(svcMux)}
-
-	// Admin server
-	adminMux := adminHandler.SetupRoutes()
-
-	// 添加健康检查路由
-	adminMux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		code, err := client.PingV2(r.Context(), base)
+	if isHTTPS {
+		// 启动全协议 HTTPS 并支持重定向
+		err := startHTTPSWithRedirect(*listenAddr, handler, certPath, keyPath, cfg.Server.Domain)
 		if err != nil {
-			http.Error(w, fmt.Sprintf("upstream ping error: %v", err), http.StatusServiceUnavailable)
-			return
+			ulog.Fatal(fmt.Sprintf("服务器启动失败: %v", err))
 		}
-		if code == 200 || code == 401 { // registry typical
-			stats.AddHealth(code)
-			fmt.Fprintf(w, "ok upstream_status=%d base=%s", code, base)
-			return
+	} else {
+		ulog.Info(fmt.Sprintf("正在启动 HTTP 服务于 %s", *listenAddr))
+		if err := http.ListenAndServe(*listenAddr, handler); err != nil {
+			ulog.Fatal(fmt.Sprintf("HTTP 服务出错: %v", err))
 		}
-		stats.AddHealth(code)
-		http.Error(w, fmt.Sprintf("upstream status=%d base=%s", code, base), http.StatusServiceUnavailable)
-	})
-
-	admin := &http.Server{Addr: *adminAddr, Handler: logRequests(adminMux)}
-
-	go func() {
-		ulog.Info(fmt.Sprintf("service listen on %s, base=%s", *listenAddr, base))
-		if err := svc.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			ulog.Fatal(fmt.Sprintf("service server error: %v", err))
-		}
-	}()
-	ulog.Info(fmt.Sprintf("admin listen on %s", *adminAddr))
-	if err := admin.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		ulog.Fatal(fmt.Sprintf("admin server error: %v", err))
 	}
 }
 
-func clientDo(c *registry.Client, req *http.Request) (*http.Response, error) {
-	// leverage existing client with timeout settings via exported methods
-	// we can't access client.http directly; reuse higher-level flows when possible
-	// For generic proxy, do a direct round-trip using a minimal helper via manifest GET for method mapping is not suitable.
-	// Implement a tiny adapter through default http.Client; but to keep behavior consistent with registry client,
-	// we create a new request and use a short-lived client with similar transport.
-	// To avoid duplication, use HeadManifest/GetManifest when applicable; for generic paths, use internal http via a new temp client.
-	// Here simplify by using http.DefaultTransport with context timeout set by req.Context().
-	// Since registry.Client's Transport is tuned, we can expose a small helper here. For now, fall back to net/http default.
-	return http.DefaultClient.Do(req)
+// startHTTPSWithRedirect 启动 HTTPS 服务，并在同一端口支持 HTTP 重定向
+func startHTTPSWithRedirect(addr string, handler http.Handler, certFile, keyFile, domain string) error {
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return err
+	}
+
+	tlsConfig := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	ulog.Info(fmt.Sprintf("HTTPS 服务已在 %s 就绪，支持自动重定向", addr))
+
+	// 创建一个用于分发 TLS 连接的 chan listener
+	tlsListener := &chanListener{
+		addr: ln.Addr(),
+		ch:   make(chan net.Conn),
+	}
+
+	// 启动 HTTPS Server
+	server := &http.Server{
+		Handler:   handler,
+		TLSConfig: tlsConfig,
+	}
+	go server.Serve(tls.NewListener(tlsListener, tlsConfig))
+
+	// 主循环嗅探协议
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			continue
+		}
+		go func(c net.Conn) {
+			firstByte := make([]byte, 1)
+			c.SetReadDeadline(time.Now().Add(3 * time.Second))
+			n, err := c.Read(firstByte)
+			c.SetReadDeadline(time.Time{})
+
+			if err != nil || n == 0 {
+				c.Close()
+				return
+			}
+
+			if firstByte[0] == 0x16 {
+				// TLS Handshake - 送入 HTTPS Server
+				tlsListener.ch <- &prefixConn{Conn: c, firstByte: firstByte[0]}
+			} else {
+				// Plain HTTP - 执行重定向
+				handleHTTPRedirect(c, domain)
+			}
+		}(conn)
+	}
+}
+
+func handleHTTPRedirect(conn net.Conn, domain string) {
+	ulog.Info(fmt.Sprintf("检测到来自 %s 的纯 HTTP 请求，重定向到 HTTPS", conn.RemoteAddr()))
+	_, port, _ := net.SplitHostPort(conn.LocalAddr().String())
+	location := fmt.Sprintf("https://%s:%s/", domain, port)
+	if port == "443" {
+		location = fmt.Sprintf("https://%s/", domain)
+	}
+
+	response := fmt.Sprintf("HTTP/1.1 301 Moved Permanently\r\n"+
+		"Location: %s\r\n"+
+		"Content-Length: 0\r\n"+
+		"Connection: close\r\n\r\n", location)
+	conn.Write([]byte(response))
+	conn.Close()
+}
+
+// chanListener 实现 net.Listener，从 channel 中获取连接
+type chanListener struct {
+	addr net.Addr
+	ch   chan net.Conn
+}
+
+func (l *chanListener) Accept() (net.Conn, error) {
+	c, ok := <-l.ch
+	if !ok {
+		return nil, fmt.Errorf("listener closed")
+	}
+	return c, nil
+}
+func (l *chanListener) Close() error   { close(l.ch); return nil }
+func (l *chanListener) Addr() net.Addr { return l.addr }
+
+type prefixConn struct {
+	net.Conn
+	firstByte byte
+	readDone  bool
+}
+
+func (c *prefixConn) Read(b []byte) (int, error) {
+	if !c.readDone {
+		b[0] = c.firstByte
+		c.readDone = true
+		n, err := c.Conn.Read(b[1:])
+		return n + 1, err
+	}
+	return c.Conn.Read(b)
 }
 
 func logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 过滤高频管理接口日志
+		path := r.URL.Path
+		if path == "/stats" || path == "/healthz" || strings.HasPrefix(path, "/static/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		start := time.Now()
 		next.ServeHTTP(w, r)
-		dur := time.Since(start)
-		ulog.Info(fmt.Sprintf("%s %s %s %.1fms", r.RemoteAddr, r.Method, r.URL.String(), float64(dur.Milliseconds())))
+
+		// 提取来源 IP (去掉端口)
+		ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if ip == "" {
+			ip = r.RemoteAddr
+		}
+
+		ulog.Info(fmt.Sprintf("[%s] %s %s %v", ip, r.Method, path, time.Since(start)))
 	})
 }
-
-// ---- token cache ----
-
-func ioCopy(w http.ResponseWriter, body io.Reader) {
-	// Stream response body efficiently
-	buf := make([]byte, 32*1024)
-	for {
-		n, err := body.Read(buf)
-		if n > 0 {
-			_, _ = w.Write(buf[:n])
-		}
-		if err != nil {
-			break
-		}
-	}
-}
-
-func absDuration(d time.Duration) time.Duration {
-	if d < 0 {
-		return -d
-	}
-	return d
-}
-
-// 获取上游Token URL

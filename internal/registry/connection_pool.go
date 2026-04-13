@@ -7,8 +7,6 @@ import (
 	"time"
 
 	ulog "docker-relay-service/internal/utils"
-
-	"github.com/sirupsen/logrus"
 )
 
 // ConnectionPool 单个镜源的连接池
@@ -118,15 +116,10 @@ func (mcp *MirrorConnectionPool) GetClient(mirrorURL string) (*Client, error) {
 
 		mcp.updateStats(mirrorURL, 1, -1) // 活跃+1，可用-1
 
-		ulog.Debug("获取连接成功", logrus.Fields{
-			"mirror": mirrorURL,
-			"inUse":  pool.inUse,
-		})
-
 		return client, nil
 
 	case <-time.After(5 * time.Second):
-		ulog.Warn("获取连接超时", logrus.Fields{"mirror": mirrorURL})
+		ulog.Warnf("获取连接超时: mirror=%s", mirrorURL)
 		return nil, fmt.Errorf("获取连接超时: %s", mirrorURL)
 	}
 }
@@ -138,7 +131,7 @@ func (mcp *MirrorConnectionPool) ReturnClient(mirrorURL string, client *Client) 
 	mcp.mu.RUnlock()
 
 	if !exists {
-		ulog.Warn("尝试归还连接到不存在的镜源", logrus.Fields{"mirror": mirrorURL})
+		ulog.Warnf("尝试归还连接到不存在的镜源: mirror=%s", mirrorURL)
 		return
 	}
 
@@ -152,14 +145,9 @@ func (mcp *MirrorConnectionPool) ReturnClient(mirrorURL string, client *Client) 
 
 		mcp.updateStats(mirrorURL, -1, 1) // 活跃-1，可用+1
 
-		ulog.Debug("归还连接成功", logrus.Fields{
-			"mirror": mirrorURL,
-			"inUse":  pool.inUse,
-		})
-
 	default:
 		// 连接池已满，丢弃连接
-		ulog.Warn("连接池已满，丢弃连接", logrus.Fields{"mirror": mirrorURL})
+		ulog.Warnf("连接池已满，丢弃连接: mirror=%s", mirrorURL)
 	}
 }
 
@@ -238,7 +226,7 @@ func (mcp *MirrorConnectionPool) Close() error {
 			<-pool.available
 		}
 
-		ulog.Debug("关闭镜源连接池", logrus.Fields{"mirror": mirrorURL})
+		ulog.Debugf("关闭镜源连接池: mirror=%s", mirrorURL)
 	}
 
 	// 清空连接池映射

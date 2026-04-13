@@ -165,7 +165,7 @@ func GetServerAddr() string {
 // GetAdminAddr 获取管理服务器地址
 func GetAdminAddr() string {
 	config := GetGlobalConfig()
-	return fmt.Sprintf("%s:%d", config.Server.Host, config.Server.AdminPort)
+	return fmt.Sprintf("%s:%d", config.Server.Host, config.Server.Port)
 }
 
 // GetDownloadTimeout 获取下载超时时间

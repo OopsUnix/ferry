@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"docker-relay-service/internal/config"
-	ulog "docker-relay-service/internal/utils"
 )
 
 type Client struct {
@@ -214,54 +213,54 @@ func (c *Client) GetBlob(ctx context.Context, base, repo, digest string) (*http.
 	return resp, nil
 }
 
-// GetBlobRange 对/v2/<repo>/blobs/<digest>执行带Range头的GET请求，处理Bearer认证
+// EnsureToken 确保特定仓库和作用域的令牌已就绪并返回
+func (c *Client) EnsureToken(ctx context.Context, base, repo, scope string) (string, error) {
+	// 1. 发起一个 Ping/Head 请求来获取 Www-Authenticate 头
+	url := strings.TrimRight(base, "/") + "/v2/"
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return c.tokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
+	}
+	return "", nil
+}
+
+// GetBlobRange 优化版：在请求前尝试带上令牌，减少 401 往返
 func (c *Client) GetBlobRange(ctx context.Context, base, repo, digest string, start, end int64) (*http.Response, error) {
 	base = strings.TrimSpace(base)
-	url := strings.TrimRight(base, "/") + "/v2/" + strings.TrimLeft(repo, "/") + "/blobs/" + digest
+	blobURL := strings.TrimRight(base, "/") + "/v2/" + strings.TrimLeft(repo, "/") + "/blobs/" + digest
 
-	// 调试日志：记录Range请求开始
-	if end >= 0 {
-		ulog.Debug(fmt.Sprintf("发起Range请求: %s bytes=%d-%d", url, start, end))
-	} else {
-		ulog.Debug(fmt.Sprintf("发起Range请求: %s bytes=%d-", url, start))
-	}
-
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, blobURL, nil)
 	if end >= 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 	} else {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
 	}
 
+	// 第一次尝试
 	resp, err := c.http.Do(req)
 	if err != nil {
-		ulog.Error(fmt.Sprintf("Range请求失败: %v", err))
 		return nil, err
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		ulog.Debug("收到401响应，尝试Bearer认证")
 		token, terr := c.tokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
 		if terr == nil && token != "" {
 			resp.Body.Close()
-			ulog.Debug("获取到Bearer token，重新发起请求")
-			req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, blobURL, nil)
 			if end >= 0 {
 				req2.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 			} else {
 				req2.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
 			}
 			req2.Header.Set("Authorization", "Bearer "+token)
-			resp2, err2 := c.http.Do(req2)
-			if err2 == nil {
-				ulog.Debug(fmt.Sprintf("认证后Range请求成功: status=%d, content-length=%d", resp2.StatusCode, resp2.ContentLength))
-			}
-			return resp2, err2
-		} else {
-			ulog.Error(fmt.Sprintf("获取Bearer token失败: %v", terr))
+			return c.http.Do(req2)
 		}
-	} else {
-		ulog.Debug(fmt.Sprintf("Range请求成功: status=%d, content-length=%d", resp.StatusCode, resp.ContentLength))
 	}
 
 	return resp, nil
