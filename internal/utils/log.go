@@ -40,17 +40,8 @@ func (f *CustomFormatter) Format(entry *logrus.Entry) ([]byte, error) {
 		levelText = level
 	}
 
-	// 最终格式: 2026-04-13 21:29:30.051 [INFO] 消息内容 {field1=val1, field2=val2}
-	var fieldsStr string
-	if len(entry.Data) > 0 {
-		var parts []string
-		for k, v := range entry.Data {
-			parts = append(parts, fmt.Sprintf("%s=%v", k, v))
-		}
-		fieldsStr = " {" + strings.Join(parts, ", ") + "}"
-	}
-
-	line := fmt.Sprintf("%s [%s] %s%s\n", timestamp, levelText, entry.Message, fieldsStr)
+	// 最终格式: 2026-04-13 21:29:30.051 [INFO] 消息内容
+	line := fmt.Sprintf("%s [%s] %s\n", timestamp, levelText, entry.Message)
 	return []byte(line), nil
 }
 
@@ -110,45 +101,11 @@ type LogConfig struct {
 }
 
 // 直接操作字符串的日志接口
-func Debug(msg string, fields ...logrus.Fields) {
-	if len(fields) > 0 {
-		logrus.WithFields(fields[0]).Debug(msg)
-	} else {
-		logrus.Debug(msg)
-	}
-}
-
-func Info(msg string, fields ...logrus.Fields) {
-	if len(fields) > 0 {
-		logrus.WithFields(fields[0]).Info(msg)
-	} else {
-		logrus.Info(msg)
-	}
-}
-
-func Warn(msg string, fields ...logrus.Fields) {
-	if len(fields) > 0 {
-		logrus.WithFields(fields[0]).Warn(msg)
-	} else {
-		logrus.Warn(msg)
-	}
-}
-
-func Error(msg string, fields ...logrus.Fields) {
-	if len(fields) > 0 {
-		logrus.WithFields(fields[0]).Error(msg)
-	} else {
-		logrus.Error(msg)
-	}
-}
-
-func Fatal(msg string, fields ...logrus.Fields) {
-	if len(fields) > 0 {
-		logrus.WithFields(fields[0]).Fatal(msg)
-	} else {
-		logrus.Fatal(msg)
-	}
-}
+func Debug(msg string) { logrus.Debug(msg) }
+func Info(msg string)  { logrus.Info(msg) }
+func Warn(msg string)  { logrus.Warn(msg) }
+func Error(msg string) { logrus.Error(msg) }
+func Fatal(msg string) { logrus.Fatal(msg) }
 
 // Infof 等带格式化的接口
 func Debugf(f string, a ...interface{}) { logrus.Debugf(f, a...) }

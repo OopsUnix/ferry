@@ -10,8 +10,6 @@ import (
 	"time"
 
 	ulog "docker-relay-service/internal/utils"
-
-	"github.com/sirupsen/logrus"
 )
 
 // MultiMirrorService 多镜源下载服务
@@ -135,12 +133,8 @@ func (mms *MultiMirrorService) DownloadBlob(ctx context.Context, req DownloadReq
 	startTime := time.Now()
 
 	// 记录开始下载的详细信息
-	ulog.Info("开始层文件 blob 下载:", logrus.Fields{
-		"repository": req.Repository,
-		"digest":     req.Digest,
-		"platform":   req.Platform,
-		"cacheOnly":  req.CacheOnly,
-	})
+	ulog.Infof("开始层文件 blob 下载: repository=%s, digest=%s, platform=%s, cacheOnly=%t",
+		req.Repository, req.Digest, req.Platform, req.CacheOnly)
 
 	// 检查缓存
 	cachePath := filepath.Join(mms.cacheDir, req.Digest)
@@ -149,14 +143,8 @@ func (mms *MultiMirrorService) DownloadBlob(ctx context.Context, req DownloadReq
 		if err == nil {
 			// 获取缓存文件信息
 			if stat, statErr := file.Stat(); statErr == nil {
-				ulog.Debug("命中缓存", logrus.Fields{
-					"repository":  req.Repository,
-					"digestShort": req.Digest[:12],
-					"cachePath":   cachePath,
-					"cachedSize":  stat.Size(),
-					"cacheAge":    time.Since(stat.ModTime()).String(),
-					"hitDuration": time.Since(startTime).String(),
-				})
+				ulog.Debugf("命中缓存: repository=%s, digestShort=%s, cachePath=%s, cachedSize=%d, cacheAge=%s, hitDuration=%s",
+					req.Repository, req.Digest[:12], cachePath, stat.Size(), time.Since(stat.ModTime()).String(), time.Since(startTime).String())
 			}
 			return file, nil
 		}
@@ -165,25 +153,14 @@ func (mms *MultiMirrorService) DownloadBlob(ctx context.Context, req DownloadReq
 	// 通过HEAD请求获取blob大小
 	blobSize, err := mms.getBlobSize(ctx, req.Repository, req.Digest)
 	if err != nil {
-		ulog.Error("获取blob大小失败", logrus.Fields{
-			"repository":  req.Repository,
-			"digestShort": req.Digest[:12],
-			"error":       err.Error(),
-			"duration":    time.Since(startTime).String(),
-		})
+		ulog.Errorf("获取blob大小失败: repository=%s, digestShort=%s, error=%v, duration=%s",
+			req.Repository, req.Digest[:12], err, time.Since(startTime).String())
 		return nil, fmt.Errorf("获取blob大小失败: %w", err)
 	}
 
 	// 记录blob详细信息
-	ulog.Info("blob信息获取成功", logrus.Fields{
-		"repository":     req.Repository,
-		"digestShort":    req.Digest[:12],
-		"blobSize":       blobSize,
-		"blobSizeHuman":  ulog.FormatBytes(blobSize),
-		"mediaType":      "application/octet-stream",
-		"compressionEst": estimateCompressionRatio(blobSize),
-		"headDuration":   time.Since(startTime).String(),
-	})
+	ulog.Infof("blob信息获取成功: repository=%s, digestShort=%s, blobSize=%d, blobSizeHuman=%s, mediaType=%s, compressionEst=%s, headDuration=%s",
+		req.Repository, req.Digest[:12], blobSize, ulog.FormatBytes(blobSize), "application/octet-stream", estimateCompressionRatio(blobSize), time.Since(startTime).String())
 
 	// 创建BlobInfo
 	blobInfo := BlobInfo{
@@ -199,56 +176,30 @@ func (mms *MultiMirrorService) DownloadBlob(ctx context.Context, req DownloadReq
 	digestShort := req.Digest[:12]
 	if len(chunkStrategy.Chunks) > 1 {
 		// 分片下载
-		ulog.Debug("任务决策", logrus.Fields{
-			"blobDigest":  digestShort,
-			"blobSize":    ulog.FormatBytes(blobSize),
-			"chunk":       true,
-			"chunkSize":   ulog.FormatBytes(chunkStrategy.ChunkSize),
-			"totalChunks": len(chunkStrategy.Chunks),
-		})
+		ulog.Debugf("任务决策: blobDigest=%s, blobSize=%s, chunk=%t, chunkSize=%s, totalChunks=%d",
+			digestShort, ulog.FormatBytes(blobSize), true, ulog.FormatBytes(chunkStrategy.ChunkSize), len(chunkStrategy.Chunks))
 
 		// 记录每个分片的详细信息
 		for _, chunk := range chunkStrategy.Chunks {
-			ulog.Debug("分片任务", logrus.Fields{
-				"blobDigest": digestShort,
-				"chunkID":    chunk.ChunkID,
-				"chunkRange": fmt.Sprintf("%d-%d", chunk.Start, chunk.End),
-				"chunkSize":  ulog.FormatBytes(chunk.Size),
-				"mirrorURL":  chunk.MirrorURL,
-			})
+			ulog.Debugf("分片任务: blobDigest=%s, chunkID=%d, chunkRange=%d-%d, chunkSize=%s, mirrorURL=%s",
+				digestShort, chunk.ChunkID, chunk.Start, chunk.End, ulog.FormatBytes(chunk.Size), chunk.MirrorURL)
 		}
 	} else {
 		// 不分片下载
-		ulog.Debug("任务决策", logrus.Fields{
-			"blobDigest": digestShort,
-			"blobSize":   ulog.FormatBytes(blobSize),
-			"chunk":      false,
-			"mirrorURL":  chunkStrategy.Chunks[0].MirrorURL,
-		})
+		ulog.Debugf("任务决策: blobDigest=%s, blobSize=%s, chunk=%t, mirrorURL=%s",
+			digestShort, ulog.FormatBytes(blobSize), false, chunkStrategy.Chunks[0].MirrorURL)
 	}
 
 	// 记录分片策略详情
-	ulog.Info("blob分片策略计算完成", logrus.Fields{
-		"repository":     req.Repository,
-		"digestShort":    digestShort,
-		"totalChunks":    len(chunkStrategy.Chunks),
-		"chunkSize":      chunkStrategy.ChunkSize,
-		"chunkSizeHuman": ulog.FormatBytes(chunkStrategy.ChunkSize),
-		"estimatedTime":  ulog.EstimateDownloadTime(blobSize, len(chunkStrategy.Chunks)),
-		"concurrency":    len(mms.config.MirrorURLs),
-		"strategyTime":   time.Since(startTime).String(),
-	})
+	ulog.Infof("blob分片策略计算完成: repository=%s, digestShort=%s, totalChunks=%d, chunkSize=%d, chunkSizeHuman=%s, estimatedTime=%s, concurrency=%d, strategyTime=%s",
+		req.Repository, digestShort, len(chunkStrategy.Chunks), chunkStrategy.ChunkSize, ulog.FormatBytes(chunkStrategy.ChunkSize),
+		ulog.EstimateDownloadTime(blobSize, len(chunkStrategy.Chunks)), len(mms.config.MirrorURLs), time.Since(startTime).String())
 
 	// 并发下载分片
 	chunkResults, err := mms.blobDownloader.DownloadBlobChunks(ctx, req.Repository, blobInfo, chunkStrategy.Chunks)
 	if err != nil {
-		ulog.Error("blob分片下载失败", logrus.Fields{
-			"repository":  req.Repository,
-			"digestShort": req.Digest[:12],
-			"totalChunks": len(chunkStrategy.Chunks),
-			"error":       err.Error(),
-			"duration":    time.Since(startTime).String(),
-		})
+		ulog.Errorf("blob分片下载失败: repository=%s, digestShort=%s, totalChunks=%d, error=%v, duration=%s",
+			req.Repository, req.Digest[:12], len(chunkStrategy.Chunks), err, time.Since(startTime).String())
 		return nil, fmt.Errorf("blob分片下载失败: %w", err)
 	}
 
@@ -257,14 +208,8 @@ func (mms *MultiMirrorService) DownloadBlob(ctx context.Context, req DownloadReq
 	totalDownloaded := int64(0)
 	for _, result := range chunkResults {
 		if result.Error != nil {
-			ulog.Error("分片下载失败详情", logrus.Fields{
-				"repository":  req.Repository,
-				"digestShort": req.Digest[:12],
-				"chunkID":     result.ChunkID,
-				"mirrorURL":   result.MirrorURL,
-				"error":       result.Error.Error(),
-				"duration":    result.Duration.String(),
-			})
+			ulog.Errorf("分片下载失败详情: repository=%s, digestShort=%s, chunkID=%d, mirrorURL=%s, error=%v, duration=%s",
+				req.Repository, req.Digest[:12], result.ChunkID, result.MirrorURL, result.Error, result.Duration.String())
 			return nil, fmt.Errorf("分片 %d 下载失败: %w", result.ChunkID, result.Error)
 		}
 		successCount++
@@ -274,51 +219,29 @@ func (mms *MultiMirrorService) DownloadBlob(ctx context.Context, req DownloadReq
 	// 记录下载成功统计
 	downloadDuration := time.Since(startTime)
 	avgSpeed := float64(totalDownloaded) / downloadDuration.Seconds()
-	ulog.Info("blob分片下载完成", logrus.Fields{
-		"repository":      req.Repository,
-		"digestShort":     req.Digest[:12],
-		"successChunks":   successCount,
-		"totalChunks":     len(chunkResults),
-		"downloadedBytes": totalDownloaded,
-		"downloadedHuman": ulog.FormatBytes(totalDownloaded),
-		"downloadTime":    downloadDuration.String(),
-		"avgSpeed":        fmt.Sprintf("%.2f MB/s", avgSpeed/1024/1024),
-		"concurrencyEff":  fmt.Sprintf("%.1f%%", float64(successCount)*100/float64(len(mms.config.MirrorURLs))),
-	})
+	ulog.Infof("blob分片下载完成: repository=%s, digestShort=%s, successChunks=%d, totalChunks=%d, downloadedBytes=%d, downloadedHuman=%s, downloadTime=%s, avgSpeed=%.2f MB/s, concurrencyEff=%.1f%%",
+		req.Repository, req.Digest[:12], successCount, len(chunkResults), totalDownloaded, ulog.FormatBytes(totalDownloaded),
+		downloadDuration.String(), avgSpeed/1024/1024, float64(successCount)*100/float64(len(mms.config.MirrorURLs)))
 
 	// 启动合并任务并提供分片数据
 	if _, err := mms.streamMerger.StartMergeJobWithData(ctx, req.Digest, blobSize, chunkResults); err != nil {
-		ulog.Error("启动合并任务失败", logrus.Fields{
-			"repository":  req.Repository,
-			"digestShort": req.Digest[:12],
-			"blobSize":    blobSize,
-			"error":       err.Error(),
-			"duration":    time.Since(startTime).String(),
-		})
+		ulog.Errorf("启动合并任务失败: repository=%s, digestShort=%s, blobSize=%d, error=%v, duration=%s",
+			req.Repository, req.Digest[:12], blobSize, err, time.Since(startTime).String())
 		return nil, fmt.Errorf("启动合并任务失败: %w", err)
 	}
 
 	// 等待合并完成
 	if err := mms.streamMerger.WaitForJob(ctx, req.Digest); err != nil {
-		ulog.Error("等待blob合并完成失败", logrus.Fields{
-			"repository":  req.Repository,
-			"digestShort": req.Digest[:12],
-			"error":       err.Error(),
-			"duration":    time.Since(startTime).String(),
-		})
+		ulog.Errorf("等待blob合并完成失败: repository=%s, digestShort=%s, error=%v, duration=%s",
+			req.Repository, req.Digest[:12], err, time.Since(startTime).String())
 		return nil, fmt.Errorf("等待blob合并完成失败: %w", err)
 	}
 
 	// 打开文件并返回
 	file, err := os.Open(cachePath)
 	if err != nil {
-		ulog.Error("打开合并后的blob文件失败", logrus.Fields{
-			"repository":  req.Repository,
-			"digestShort": req.Digest[:12],
-			"cachePath":   cachePath,
-			"error":       err.Error(),
-			"duration":    time.Since(startTime).String(),
-		})
+		ulog.Errorf("打开合并后的blob文件失败: repository=%s, digestShort=%s, cachePath=%s, error=%v, duration=%s",
+			req.Repository, req.Digest[:12], cachePath, err, time.Since(startTime).String())
 		return nil, fmt.Errorf("打开合并后的blob文件失败: %w", err)
 	}
 
@@ -327,30 +250,15 @@ func (mms *MultiMirrorService) DownloadBlob(ctx context.Context, req DownloadReq
 		totalDuration := time.Since(startTime)
 		finalSpeed := float64(stat.Size()) / totalDuration.Seconds()
 
-		ulog.Info("多镜源blob下载完成", logrus.Fields{
-			"repository":     req.Repository,
-			"digestShort":    req.Digest[:12],
-			"finalSize":      stat.Size(),
-			"finalSizeHuman": ulog.FormatBytes(stat.Size()),
-			"totalDuration":  totalDuration.String(),
-			"finalSpeed":     fmt.Sprintf("%.2f MB/s", finalSpeed/1024/1024),
-			"cachePath":      cachePath,
-			"integrity":      "verified",
-			"compressionEff": fmt.Sprintf("%.1f%%", float64(stat.Size())*100/float64(blobSize)),
-		})
+		ulog.Infof("多镜源blob下载完成: repository=%s, digestShort=%s, finalSize=%d, finalSizeHuman=%s, totalDuration=%s, finalSpeed=%.2f MB/s, cachePath=%s, integrity=%s, compressionEff=%.1f%%",
+			req.Repository, req.Digest[:12], stat.Size(), ulog.FormatBytes(stat.Size()), totalDuration.String(),
+			finalSpeed/1024/1024, cachePath, "verified", float64(stat.Size())*100/float64(blobSize))
 	}
 
 	return file, nil
 }
 
 // DownloadBlobStreaming 流式下载blob并写入输出流（真正的流式传输）
-// 功能：边下载边合并边返回，降低延迟和内存占用
-// 参数：
-//   - ctx: 上下文控制
-//   - req: 下载请求
-//   - writer: 输出流（如http.ResponseWriter）
-//
-// 返回：错误信息
 func (mms *MultiMirrorService) DownloadBlobStreaming(
 	ctx context.Context,
 	req DownloadRequest,
@@ -359,11 +267,8 @@ func (mms *MultiMirrorService) DownloadBlobStreaming(
 	startTime := time.Now()
 	digestShort := req.Digest[:12]
 
-	ulog.Info("开始流式下载blob", logrus.Fields{
-		"repository":    req.Repository,
-		"digestShort":   digestShort,
-		"streamingMode": true,
-	})
+	ulog.Infof("开始流式下载blob: repository=%s, digestShort=%s, streamingMode=%t",
+		req.Repository, digestShort, true)
 
 	// 检查缓存
 	cachePath := filepath.Join(mms.cacheDir, req.Digest)
@@ -373,11 +278,8 @@ func (mms *MultiMirrorService) DownloadBlobStreaming(
 		if err == nil {
 			defer file.Close()
 			_, copyErr := io.Copy(writer, file)
-			ulog.Info("从缓存流式返回", logrus.Fields{
-				"digestShort": digestShort,
-				"cachePath":   cachePath,
-				"duration":    time.Since(startTime).String(),
-			})
+			ulog.Infof("从缓存流式返回: digestShort=%s, cachePath=%s, duration=%s",
+				digestShort, cachePath, time.Since(startTime).String())
 			return copyErr
 		}
 	}
@@ -398,11 +300,8 @@ func (mms *MultiMirrorService) DownloadBlobStreaming(
 	// 生成分片策略
 	chunkStrategy := mms.blobDownloader.CalculateBlobChunks(blobSize)
 
-	ulog.Info("blob分片策略计算完成", logrus.Fields{
-		"digestShort": digestShort,
-		"totalChunks": len(chunkStrategy.Chunks),
-		"chunkSize":   ulog.FormatBytes(chunkStrategy.ChunkSize),
-	})
+	ulog.Infof("blob分片策略计算完成: digestShort=%s, totalChunks=%d, chunkSize=%s",
+		digestShort, len(chunkStrategy.Chunks), ulog.FormatBytes(chunkStrategy.ChunkSize))
 
 	// 创建缓存文件
 	tempCachePath := cachePath + ".tmp"
@@ -434,10 +333,7 @@ func (mms *MultiMirrorService) DownloadBlobStreaming(
 			chunkCh,
 		)
 		if downloadErr != nil {
-			ulog.Error("流式下载失败", logrus.Fields{
-				"digestShort": digestShort,
-				"error":       downloadErr.Error(),
-			})
+			ulog.Errorf("流式下载失败: digestShort=%s, error=%v", digestShort, downloadErr)
 		}
 	}()
 
@@ -457,12 +353,8 @@ func (mms *MultiMirrorService) DownloadBlobStreaming(
 	}
 
 	totalDuration := time.Since(startTime)
-	ulog.Info("流式下载完成", logrus.Fields{
-		"digestShort":   digestShort,
-		"totalSize":     ulog.FormatBytes(blobSize),
-		"totalDuration": totalDuration.String(),
-		"avgSpeed":      fmt.Sprintf("%.2f MB/s", float64(blobSize)/totalDuration.Seconds()/1024/1024),
-	})
+	ulog.Infof("流式下载完成: digestShort=%s, totalSize=%s, totalDuration=%s, avgSpeed=%.2f MB/s",
+		digestShort, ulog.FormatBytes(blobSize), totalDuration.String(), float64(blobSize)/totalDuration.Seconds()/1024/1024)
 
 	return nil
 }
@@ -721,20 +613,6 @@ func (mms *MultiMirrorService) getBlobInfo(ctx context.Context, req *DownloadReq
 }
 
 // DownloadImage 下载完整镜像
-//
-// 功能：
-// - 处理镜像请求，输出镜像与层信息
-// - 为每个层计算任务决策（是否分片、分片大小与数量）并记录日志
-// - 并发下载未缓存的层，聚合下载结果与统计信息
-//
-// 参数：
-// - ctx: 上下文，用于取消与超时控制
-// - repository: 仓库名
-// - tag: 镜像标签
-//
-// 返回：
-// - *ImageDownloadResult: 包含成功与否、总大小、耗时与速度等统计
-// - error: 错误信息（如 manifest 处理失败）
 func (mms *MultiMirrorService) DownloadImage(ctx context.Context, repository, tag string) (*ImageDownloadResult, error) {
 	startTime := time.Now()
 
@@ -757,22 +635,13 @@ func (mms *MultiMirrorService) DownloadImage(ctx context.Context, repository, ta
 	}
 
 	// 输出镜像下载总体信息
-	ulog.Info("镜像下载信息", logrus.Fields{
-		"repository":     repository,
-		"tag":            tag,
-		"platform":       "linux/amd64", // 默认平台，后续可从manifest config解析
-		"totalSize":      ulog.FormatBytes(manifestInfo.TotalSize),
-		"totalLayers":    len(manifestInfo.Blobs),
-		"cachedSize":     ulog.FormatBytes(manifestInfo.CachedSize),
-		"uncachedLayers": uncachedCount,
-	})
+	ulog.Infof("镜像下载信息: repository=%s, tag=%s, platform=%s, totalSize=%s, totalLayers=%d, cachedSize=%s, uncachedLayers=%d",
+		repository, tag, "linux/amd64", ulog.FormatBytes(manifestInfo.TotalSize),
+		len(manifestInfo.Blobs), ulog.FormatBytes(manifestInfo.CachedSize), uncachedCount)
 
 	// 输出层文件详细信息（使用Debug级别）
-	ulog.Debug("层文件详细信息", logrus.Fields{
-		"repository":  repository,
-		"tag":         tag,
-		"totalLayers": len(manifestInfo.Blobs),
-	})
+	ulog.Debugf("层文件详细信息: repository=%s, tag=%s, totalLayers=%d",
+		repository, tag, len(manifestInfo.Blobs))
 
 	for _, blob := range manifestInfo.Blobs {
 		cacheStatus := "未缓存"
@@ -780,11 +649,8 @@ func (mms *MultiMirrorService) DownloadImage(ctx context.Context, repository, ta
 			cacheStatus = "已缓存"
 		}
 
-		ulog.Debug(fmt.Sprintf("Layer %02d", blob.Index), logrus.Fields{
-			"digest":      blob.Digest[:12],
-			"size":        ulog.FormatBytes(blob.Size),
-			"cacheStatus": cacheStatus,
-		})
+		ulog.Debugf("Layer %02d: digest=%s, size=%s, cacheStatus=%s",
+			blob.Index, blob.Digest[:12], ulog.FormatBytes(blob.Size), cacheStatus)
 	}
 
 	// 输出逐层任务决策（是否分片、分片大小和数量）
@@ -796,33 +662,18 @@ func (mms *MultiMirrorService) DownloadImage(ctx context.Context, repository, ta
 			digestShort = digestShort[:12]
 		}
 		if len(strategy.Chunks) > 1 {
-			ulog.Info("任务决策", logrus.Fields{
-				"layerNum":    fmt.Sprintf("%02d", blob.Index),
-				"layerDigest": digestShort,
-				"blobSize":    ulog.FormatBytes(blob.Size),
-				"needChunk":   true,
-				"chunkSize":   ulog.FormatBytes(strategy.ChunkSize),
-				"totalChunks": len(strategy.Chunks),
-				"decision":    fmt.Sprintf("Blob大小 %s 超过分片阈值，将分为 %d 个分片下载", ulog.FormatBytes(blob.Size), len(strategy.Chunks)),
-			})
+			ulog.Infof("任务决策: layerNum=%s, layerDigest=%s, blobSize=%s, needChunk=%t, chunkSize=%s, totalChunks=%d, decision=%s",
+				fmt.Sprintf("%02d", blob.Index), digestShort, ulog.FormatBytes(blob.Size), true, ulog.FormatBytes(strategy.ChunkSize),
+				len(strategy.Chunks), fmt.Sprintf("Blob大小 %s 超过分片阈值，将分为 %d 个分片下载", ulog.FormatBytes(blob.Size), len(strategy.Chunks)))
 		} else {
-			ulog.Info("任务决策", logrus.Fields{
-				"layerNum":    fmt.Sprintf("%02d", blob.Index),
-				"layerDigest": digestShort,
-				"blobSize":    ulog.FormatBytes(blob.Size),
-				"needChunk":   false,
-				"decision":    fmt.Sprintf("Blob大小 %s 小于分片阈值，不分片下载", ulog.FormatBytes(blob.Size)),
-			})
+			ulog.Infof("任务决策: layerNum=%s, layerDigest=%s, blobSize=%s, needChunk=%t, decision=%s",
+				fmt.Sprintf("%02d", blob.Index), digestShort, ulog.FormatBytes(blob.Size), false,
+				fmt.Sprintf("Blob大小 %s 小于分片阈值，不分片下载", ulog.FormatBytes(blob.Size)))
 		}
 	}
 
-	ulog.Info("开始下载镜像", logrus.Fields{
-		"repository": repository,
-		"tag":        tag,
-		"totalBlobs": len(manifestInfo.Blobs),
-		"totalSize":  ulog.FormatBytes(manifestInfo.TotalSize),
-		"cachedSize": ulog.FormatBytes(manifestInfo.CachedSize),
-	})
+	ulog.Infof("开始下载镜像: repository=%s, tag=%s, totalBlobs=%d, totalSize=%s, cachedSize=%s",
+		repository, tag, len(manifestInfo.Blobs), ulog.FormatBytes(manifestInfo.TotalSize), ulog.FormatBytes(manifestInfo.CachedSize))
 
 	// 获取未缓存的layers
 	uncachedLayers := mms.manifestProcessor.GetUncachedBlobs(manifestInfo)
@@ -840,21 +691,15 @@ func (mms *MultiMirrorService) DownloadImage(ctx context.Context, repository, ta
 
 	// 如果所有layers都已缓存，直接返回
 	if len(uncachedLayers) == 0 {
-		ulog.Info("所有Blob已缓存，无需下载", logrus.Fields{
-			"repository": repository,
-			"tag":        tag,
-			"totalBlobs": len(manifestInfo.Blobs),
-		})
+		ulog.Infof("所有Blob已缓存，无需下载: repository=%s, tag=%s, totalBlobs=%d",
+			repository, tag, len(manifestInfo.Blobs))
 		result.Duration = time.Since(startTime)
 		return result, nil
 	}
 
 	// 预先进行所有任务决策，避免在并发下载中重复决策
-	ulog.Info("开始任务决策分析", logrus.Fields{
-		"repository":    repository,
-		"tag":           tag,
-		"uncachedBlobs": len(uncachedLayers),
-	})
+	ulog.Infof("开始任务决策分析: repository=%s, tag=%s, uncachedBlobs=%d",
+		repository, tag, len(uncachedLayers))
 
 	type layerTask struct {
 		layer    BlobInfo
@@ -876,31 +721,18 @@ func (mms *MultiMirrorService) DownloadImage(ctx context.Context, repository, ta
 		// 输出任务决策日志（使用Debug级别显示详细信息）
 		digestShort := layer.Digest[:12]
 		if len(chunkStrategy.Chunks) > 1 {
-			ulog.Debug("任务决策", logrus.Fields{
-				"layerDigest": digestShort,
-				"blobSize":    ulog.FormatBytes(layer.Size),
-				"chunk":       true,
-				"chunkSize":   ulog.FormatBytes(chunkStrategy.ChunkSize),
-				"totalChunks": len(chunkStrategy.Chunks),
-				"decision":    fmt.Sprintf("Blob大小 %s 超过分片阈值，执行 %d 分片下载", ulog.FormatBytes(layer.Size), len(chunkStrategy.Chunks)),
-			})
+			ulog.Debugf("任务决策: layerDigest=%s, blobSize=%s, chunk=%t, chunkSize=%s, totalChunks=%d, decision=%s",
+				digestShort, ulog.FormatBytes(layer.Size), true, ulog.FormatBytes(chunkStrategy.ChunkSize), len(chunkStrategy.Chunks),
+				fmt.Sprintf("Blob大小 %s 超过分片阈值，执行 %d 分片下载", ulog.FormatBytes(layer.Size), len(chunkStrategy.Chunks)))
 		} else {
-			ulog.Debug("任务决策", logrus.Fields{
-				"layerDigest": digestShort,
-				"blobSize":    ulog.FormatBytes(layer.Size),
-				"chunk":       false,
-				"totalChunks": 1,
-				"decision":    fmt.Sprintf("Blob大小 %s 小于分片阈值，不执行分片", ulog.FormatBytes(layer.Size)),
-			})
+			ulog.Debugf("任务决策: layerDigest=%s, blobSize=%s, chunk=%t, totalChunks=%d, decision=%s",
+				digestShort, ulog.FormatBytes(layer.Size), false, 1,
+				fmt.Sprintf("Blob大小 %s 小于分片阈值，不执行分片", ulog.FormatBytes(layer.Size)))
 		}
 	}
 
-	ulog.Info("任务决策完成，开始并发下载", logrus.Fields{
-		"repository":  repository,
-		"tag":         tag,
-		"totalTasks":  len(layerTasks),
-		"totalChunks": totalChunks,
-	})
+	ulog.Infof("任务决策完成，开始并发下载: repository=%s, tag=%s, totalTasks=%d, totalChunks=%d",
+		repository, tag, len(layerTasks), totalChunks)
 
 	// 并发下载未缓存的layers
 	var wg sync.WaitGroup

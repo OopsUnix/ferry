@@ -11,8 +11,6 @@ import (
 
 	"docker-relay-service/internal/config"
 	ulog "docker-relay-service/internal/utils"
-
-	"github.com/sirupsen/logrus"
 )
 
 const (
@@ -138,10 +136,8 @@ func (mb *MirrorBalancer) UpdateMirrorStats(mirrorURL string, duration time.Dura
 		perf.SuccessCount++
 		// 成功时重置连续失败计数和禁用状态
 		if perf.ConsecutiveFailures > 0 {
-			ulog.Info("镜源恢复成功", logrus.Fields{
-				"mirrorURL":           mirrorURL,
-				"consecutiveFailures": perf.ConsecutiveFailures,
-			})
+			ulog.Infof("镜源恢复成功: mirrorURL=%s, consecutiveFailures=%d",
+				mirrorURL, perf.ConsecutiveFailures)
 		}
 		perf.ConsecutiveFailures = 0
 		perf.DisabledUntil = time.Time{}
@@ -152,11 +148,8 @@ func (mb *MirrorBalancer) UpdateMirrorStats(mirrorURL string, duration time.Dura
 		// 连续失败 5 次触发熔断
 		if perf.ConsecutiveFailures >= 5 {
 			perf.DisabledUntil = time.Now().Add(24 * time.Hour)
-			ulog.Warn("镜源由于连续失败被熔断禁用", logrus.Fields{
-				"mirrorURL":           mirrorURL,
-				"consecutiveFailures": perf.ConsecutiveFailures,
-				"disabledUntil":       perf.DisabledUntil.Format(time.RFC3339),
-			})
+			ulog.Warnf("镜源由于连续失败被熔断禁用: mirrorURL=%s, consecutiveFailures=%d, disabledUntil=%s",
+				mirrorURL, perf.ConsecutiveFailures, perf.DisabledUntil.Format(time.RFC3339))
 		}
 	}
 
@@ -209,9 +202,7 @@ func (mb *MirrorBalancer) SelectBestMirror() string {
 
 	// 如果所有源都被熔断了，作为兜底，尝试权重最高的一个源
 	if len(weights) == 0 && disabledCount > 0 {
-		ulog.Warn("所有可用镜源均已熔断，尝试使用历史权重最高的源作为兜底", logrus.Fields{
-			"disabledCount": disabledCount,
-		})
+		ulog.Warnf("所有可用镜源均已熔断，尝试使用历史权重最高的源作为兜底: disabledCount=%d", disabledCount)
 		for _, mirror := range mb.mirrors {
 			if perf, exists := mb.performance[mirror]; exists {
 				weights = append(weights, mirrorWeight{
@@ -235,7 +226,6 @@ func (mb *MirrorBalancer) SelectBestMirror() string {
 }
 
 // NewBlobChunkDownloader 创建Blob分片下载器
-// NewBlobChunkDownloader 创建Blob分片下载器（创建新的连接池）
 func NewBlobChunkDownloader(mirrors []string, maxConnections int) *BlobChunkDownloader {
 	maxConcurrency := len(mirrors) * maxConnections
 
@@ -245,11 +235,8 @@ func NewBlobChunkDownloader(mirrors []string, maxConnections int) *BlobChunkDown
 		chunkSize = config.GetChunkSizeInBytes()
 	}
 
-	ulog.Info("创建Blob分片下载器", logrus.Fields{
-		"chunkSize":      chunkSize,
-		"maxConcurrency": maxConcurrency,
-		"mirrors":        len(mirrors),
-	})
+	ulog.Infof("创建Blob分片下载器: chunkSize=%d, maxConcurrency=%d, mirrors=%d",
+		chunkSize, maxConcurrency, len(mirrors))
 
 	// 创建连接池管理器
 	connectionPool := NewMirrorConnectionPool(mirrors, maxConnections)
@@ -273,11 +260,8 @@ func NewBlobChunkDownloaderWithPool(mirrors []string, connectionPool *MirrorConn
 		chunkSize = config.GetChunkSizeInBytes()
 	}
 
-	ulog.Info("创建Blob分片下载器（复用连接池）", logrus.Fields{
-		"chunkSize":      chunkSize,
-		"maxConcurrency": maxConcurrency,
-		"mirrors":        len(mirrors),
-	})
+	ulog.Infof("创建Blob分片下载器（复用连接池）: chunkSize=%d, maxConcurrency=%d, mirrors=%d",
+		chunkSize, maxConcurrency, len(mirrors))
 
 	return &BlobChunkDownloader{
 		mirrors:        mirrors,
@@ -351,12 +335,8 @@ func (bcd *BlobChunkDownloader) CalculateBlobChunks(blobSize int64) BlobChunkStr
 
 		// 记录分片分配详情
 		if needChunking {
-			ulog.Debug("分片分配", logrus.Fields{
-				"chunkID":    i,
-				"chunkRange": fmt.Sprintf("%d-%d", start, end),
-				"chunkSize":  ulog.FormatBytes(end - start + 1),
-				"mirrorURL":  mirrorURL,
-			})
+			ulog.Debugf("分片分配: chunkID=%d, chunkRange=%d-%d, chunkSize=%s, mirrorURL=%s",
+				i, start, end, ulog.FormatBytes(end-start+1), mirrorURL)
 		}
 	}
 
@@ -387,15 +367,9 @@ func (bcd *BlobChunkDownloader) DownloadBlobChunks(
 	}
 
 	// 输出下载开始信息
-	ulog.Info("开始下载Blob分片", logrus.Fields{
-		"repository":    repo,
-		"digest":        blobInfo.Digest[:12],
-		"blobSize":      ulog.FormatBytes(blobInfo.Size),
-		"totalChunks":   len(chunks),
-		"mirrorCount":   len(bcd.mirrors),
-		"estimatedTime": ulog.EstimateDownloadTime(totalSize, len(chunks)),
-		"startTime":     startTime.Format("15:04:05.000"),
-	})
+	ulog.Infof("开始下载Blob分片: repository=%s, digest=%s, blobSize=%s, totalChunks=%d, mirrorCount=%d, estimatedTime=%s, startTime=%s",
+		repo, digestShort, ulog.FormatBytes(blobInfo.Size), len(chunks), len(bcd.mirrors),
+		ulog.EstimateDownloadTime(totalSize, len(chunks)), startTime.Format("15:04:05.000"))
 
 	// 输出镜源任务分配详情（Debug级别）
 	for mirrorURL, chunkIDs := range mirrorAllocation {
@@ -407,13 +381,8 @@ func (bcd *BlobChunkDownloader) DownloadBlobChunks(
 			allocatedSize += chunk.Size
 		}
 
-		ulog.Debug("镜源任务分配", logrus.Fields{
-			"mirrorURL":     mirrorURL,
-			"blobNum":       fmt.Sprintf("%02d", blobInfo.Index),
-			"taskCount":     len(chunkIDs),
-			"allocatedSize": ulog.FormatBytes(allocatedSize),
-			"chunkRanges":   chunkRanges,
-		})
+		ulog.Debugf("镜源任务分配: mirrorURL=%s, blobNum=%s, taskCount=%d, allocatedSize=%s, chunkRanges=%v",
+			mirrorURL, fmt.Sprintf("%02d", blobInfo.Index), len(chunkIDs), ulog.FormatBytes(allocatedSize), chunkRanges)
 	}
 
 	// 创建任务和结果通道
@@ -428,11 +397,8 @@ func (bcd *BlobChunkDownloader) DownloadBlobChunks(
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-			ulog.Debug("启动下载工作协程", logrus.Fields{
-				"workerID":   fmt.Sprintf("%02d", workerID),
-				"blobNum":    fmt.Sprintf("%02d", blobInfo.Index),
-				"blobDigest": digestShort,
-			})
+			ulog.Debugf("启动下载工作协程: workerID=%s, blobNum=%s, blobDigest=%s",
+				fmt.Sprintf("%02d", workerID), fmt.Sprintf("%02d", blobInfo.Index), digestShort)
 			bcd.chunkDownloadWorker(ctx, workerID, taskCh, resultCh)
 		}(i + 1) // 工作线程ID从1开始
 	}
@@ -453,25 +419,15 @@ func (bcd *BlobChunkDownloader) DownloadBlobChunks(
 				Retry:       0,
 			}
 
-			ulog.Debug("分发下载任务", logrus.Fields{
-				"blobNum":    fmt.Sprintf("%02d", blobInfo.Index),
-				"blobDigest": digestShort,
-				"chunkID":    chunk.ChunkID,
-				"chunkRange": fmt.Sprintf("%d-%d", chunk.Start, chunk.End),
-				"chunkSize":  ulog.FormatBytes(chunk.Size),
-				"mirrorURL":  chunk.MirrorURL,
-				"taskTime":   time.Now().Format("15:04:05.000"),
-			})
+			ulog.Debugf("分发下载任务: blobNum=%s, blobDigest=%s, chunkID=%d, chunkRange=%d-%d, chunkSize=%s, mirrorURL=%s, taskTime=%s",
+				fmt.Sprintf("%02d", blobInfo.Index), digestShort, chunk.ChunkID, chunk.Start, chunk.End,
+				ulog.FormatBytes(chunk.Size), chunk.MirrorURL, time.Now().Format("15:04:05.000"))
 
 			select {
 			case taskCh <- task:
 			case <-ctx.Done():
-				ulog.Warn("任务分发被取消", logrus.Fields{
-					"blobNum":    fmt.Sprintf("%02d", blobInfo.Index),
-					"blobDigest": digestShort,
-					"chunkID":    chunk.ChunkID,
-					"reason":     "context cancelled",
-				})
+				ulog.Warnf("任务分发被取消: blobNum=%s, blobDigest=%s, chunkID=%d, reason=%s",
+					fmt.Sprintf("%02d", blobInfo.Index), digestShort, chunk.ChunkID, "context cancelled")
 				return
 			}
 		}
@@ -510,16 +466,9 @@ func (bcd *BlobChunkDownloader) DownloadBlobChunks(
 					elapsed := time.Since(startTime)
 					speed := float64(downloadedBytes) / elapsed.Seconds() / (1024 * 1024) // MB/s
 
-					ulog.Info("下载进度更新", logrus.Fields{
-						"blobDigest":      digestShort,
-						"progress":        fmt.Sprintf("%.1f%%", progress),
-						"downloadedBytes": ulog.FormatBytes(downloadedBytes),
-						"totalBytes":      ulog.FormatBytes(totalSize),
-						"currentSpeed":    fmt.Sprintf("%.1f MB/s", speed),
-						"elapsed":         elapsed.Truncate(time.Millisecond).String(),
-						"successChunks":   successCount,
-						"failedChunks":    failureCount,
-					})
+					ulog.Infof("下载进度更新: blobDigest=%s, progress=%.1f%%, downloadedBytes=%s, totalBytes=%s, currentSpeed=%.1f MB/s, elapsed=%s, successChunks=%d, failedChunks=%d",
+						digestShort, progress, ulog.FormatBytes(downloadedBytes), ulog.FormatBytes(totalSize),
+						speed, elapsed.Truncate(time.Millisecond).String(), successCount, failureCount)
 				}
 			case <-progressDone:
 				return
@@ -550,17 +499,9 @@ func (bcd *BlobChunkDownloader) DownloadBlobChunks(
 			failureCount++
 			mirrorStats[result.MirrorURL].failureCount++
 
-			ulog.Error("分片下载失败", logrus.Fields{
-				"blobDigest":  digestShort,
-				"chunkID":     result.ChunkID,
-				"chunkRange":  fmt.Sprintf("%d-%d", chunk.Start, chunk.End),
-				"mirrorURL":   result.MirrorURL,
-				"error":       result.Error.Error(),
-				"duration":    result.Duration.Truncate(time.Millisecond).String(),
-				"retryCount":  0, // TODO: 从task中获取实际重试次数
-				"failureTime": time.Now().Format("15:04:05.000"),
-				"failureType": classifyError(result.Error),
-			})
+			ulog.Errorf("分片下载失败: blobDigest=%s, chunkID=%d, chunkRange=%d-%d, mirrorURL=%s, error=%v, duration=%s, retryCount=%d, failureTime=%s, failureType=%s",
+				digestShort, result.ChunkID, chunk.Start, chunk.End, result.MirrorURL, result.Error,
+				result.Duration.Truncate(time.Millisecond).String(), 0, time.Now().Format("15:04:05.000"), classifyError(result.Error))
 		} else {
 			successCount++
 			downloadedBytes += result.Size
@@ -569,16 +510,9 @@ func (bcd *BlobChunkDownloader) DownloadBlobChunks(
 
 			speed := float64(result.Size) / result.Duration.Seconds() / (1024 * 1024) // MB/s
 
-			ulog.Debug("分片下载成功", logrus.Fields{
-				"blobDigest":    digestShort,
-				"chunkID":       result.ChunkID,
-				"chunkRange":    fmt.Sprintf("%d-%d", chunk.Start, chunk.End),
-				"chunkSize":     ulog.FormatBytes(result.Size),
-				"mirrorURL":     result.MirrorURL,
-				"duration":      result.Duration.Truncate(time.Millisecond).String(),
-				"speed":         fmt.Sprintf("%.1f MB/s", speed),
-				"completedTime": time.Now().Format("15:04:05.000"),
-			})
+			ulog.Debugf("分片下载成功: blobDigest=%s, chunkID=%d, chunkRange=%d-%d, chunkSize=%s, mirrorURL=%s, duration=%s, speed=%.1f MB/s, completedTime=%s",
+				digestShort, result.ChunkID, chunk.Start, chunk.End, ulog.FormatBytes(result.Size),
+				result.MirrorURL, result.Duration.Truncate(time.Millisecond).String(), speed, time.Now().Format("15:04:05.000"))
 		}
 	}
 
@@ -589,24 +523,12 @@ func (bcd *BlobChunkDownloader) DownloadBlobChunks(
 	avgSpeed := float64(downloadedBytes) / totalDuration.Seconds() / (1024 * 1024) // MB/s
 
 	// 记录基本完成信息
-	ulog.Info("Blob分片下载完成", logrus.Fields{
-		"blobDigest":     digestShort,
-		"successChunks":  successCount,
-		"failedChunks":   failureCount,
-		"totalChunks":    len(chunks),
-		"downloadedSize": ulog.FormatBytes(downloadedBytes),
-		"totalSize":      ulog.FormatBytes(totalSize),
-		"totalDuration":  totalDuration.Truncate(time.Millisecond).String(),
-		"avgSpeed":       fmt.Sprintf("%.1f MB/s", avgSpeed),
-		"successRate":    fmt.Sprintf("%.1f%%", float64(successCount)/float64(len(chunks))*100),
-		"completedTime":  time.Now().Format("15:04:05.000"),
-	})
+	ulog.Infof("Blob分片下载完成: blobDigest=%s, successChunks=%d, failedChunks=%d, totalChunks=%d, downloadedSize=%s, totalSize=%s, totalDuration=%s, avgSpeed=%.1f MB/s, successRate=%.1f%%, completedTime=%s",
+		digestShort, successCount, failureCount, len(chunks), ulog.FormatBytes(downloadedBytes), ulog.FormatBytes(totalSize),
+		totalDuration.Truncate(time.Millisecond).String(), avgSpeed, float64(successCount)/float64(len(chunks))*100, time.Now().Format("15:04:05.000"))
 
 	// 记录详细的镜源统计
-	ulog.Debug("镜源性能统计", logrus.Fields{
-		"blobDigest":   digestShort,
-		"totalMirrors": len(mirrorStats),
-	})
+	ulog.Debugf("镜源性能统计: blobDigest=%s, totalMirrors=%d", digestShort, len(mirrorStats))
 
 	for mirrorURL, stats := range mirrorStats {
 		totalRequests := stats.successCount + stats.failureCount
@@ -623,17 +545,9 @@ func (bcd *BlobChunkDownloader) DownloadBlobChunks(
 			avgSpeed = float64(stats.downloadedBytes) / stats.totalDuration.Seconds() / (1024 * 1024)
 		}
 
-		ulog.Debug("镜源详细统计", logrus.Fields{
-			"blobDigest":      digestShort,
-			"mirrorURL":       mirrorURL,
-			"successCount":    stats.successCount,
-			"failureCount":    stats.failureCount,
-			"totalRequests":   totalRequests,
-			"successRate":     fmt.Sprintf("%.1f%%", successRate),
-			"downloadedBytes": ulog.FormatBytes(stats.downloadedBytes),
-			"avgDuration":     avgDuration.Truncate(time.Millisecond).String(),
-			"avgSpeed":        fmt.Sprintf("%.1f MB/s", avgSpeed),
-		})
+		ulog.Debugf("镜源详细统计: blobDigest=%s, mirrorURL=%s, successCount=%d, failureCount=%d, totalRequests=%d, successRate=%.1f%%, downloadedBytes=%s, avgDuration=%s, avgSpeed=%.1f MB/s",
+			digestShort, mirrorURL, stats.successCount, stats.failureCount, totalRequests, successRate,
+			ulog.FormatBytes(stats.downloadedBytes), avgDuration.Truncate(time.Millisecond).String(), avgSpeed)
 	}
 
 	if failureCount > 0 {
@@ -644,15 +558,6 @@ func (bcd *BlobChunkDownloader) DownloadBlobChunks(
 }
 
 // DownloadBlobChunksStreaming 流式下载Blob分片（通过channel实时传递chunk）
-// 功能：边下载边通过channel传递已完成的chunk，支持流式处理
-// 参数：
-//   - ctx: 上下文控制
-//   - repo: 仓库名
-//   - blobInfo: Blob信息
-//   - chunks: 分片列表
-//   - chunkCh: 用于传递已下载chunk的channel（调用方需要close）
-//
-// 返回：错误信息（如果有）
 func (bcd *BlobChunkDownloader) DownloadBlobChunksStreaming(
 	ctx context.Context,
 	repo string,
@@ -665,20 +570,12 @@ func (bcd *BlobChunkDownloader) DownloadBlobChunksStreaming(
 
 	// 计算总大小和分块统计
 	var totalSize int64
-	mirrorAllocation := make(map[string][]int)
 	for _, chunk := range chunks {
 		totalSize += chunk.Size
-		mirrorAllocation[chunk.MirrorURL] = append(mirrorAllocation[chunk.MirrorURL], chunk.ChunkID)
 	}
 
-	ulog.Info("开始流式下载Blob分片", logrus.Fields{
-		"repository":    repo,
-		"digest":        blobInfo.Digest[:12],
-		"blobSize":      ulog.FormatBytes(blobInfo.Size),
-		"totalChunks":   len(chunks),
-		"mirrorCount":   len(bcd.mirrors),
-		"streamingMode": true,
-	})
+	ulog.Infof("开始流式下载Blob分片: repository=%s, digest=%s, blobSize=%s, totalChunks=%d, mirrorCount=%d, streamingMode=%t",
+		repo, digestShort, ulog.FormatBytes(blobInfo.Size), len(chunks), len(bcd.mirrors), true)
 
 	// 创建任务通道
 	taskCh := make(chan ChunkDownloadTask, len(chunks))
@@ -723,11 +620,8 @@ func (bcd *BlobChunkDownloader) DownloadBlobChunksStreaming(
 	wg.Wait()
 
 	totalDuration := time.Since(startTime)
-	ulog.Info("Blob分片流式下载完成", logrus.Fields{
-		"blobDigest":    digestShort,
-		"totalChunks":   len(chunks),
-		"totalDuration": totalDuration.Truncate(time.Millisecond).String(),
-	})
+	ulog.Infof("Blob分片流式下载完成: blobDigest=%s, totalChunks=%d, totalDuration=%s",
+		digestShort, len(chunks), totalDuration.Truncate(time.Millisecond).String())
 
 	return nil
 }
@@ -755,20 +649,6 @@ func (bcd *BlobChunkDownloader) chunkDownloadWorkerStreaming(
 }
 
 // chunkDownloadWorker 分片下载工作协程
-//
-// 功能：
-// - 从任务通道接收 ChunkDownloadTask，设置工作线程ID与任务ID
-// - 调用重试下载逻辑处理分片下载
-// - 输出线程任务开始与结束的详细日志（含 taskID、layerNum、chunkID 等）
-// - 将下载结果写入结果通道，支持取消（ctx.Done）
-//
-// 参数：
-// - ctx: 上下文，用于取消与超时控制
-// - workerID: 工作协程编号（从 1 开始）
-// - taskCh: 分片下载任务通道
-// - resultCh: 下载结果通道
-//
-// 返回：无（通过通道返回结果）
 func (bcd *BlobChunkDownloader) chunkDownloadWorker(
 	ctx context.Context,
 	workerID int,
@@ -783,17 +663,9 @@ func (bcd *BlobChunkDownloader) chunkDownloadWorker(
 
 		// 记录任务开始
 		digestShort := task.BlobDigest[:12]
-		ulog.Debug("线程任务开始", logrus.Fields{
-			"workerID":   fmt.Sprintf("%02d", workerID),
-			"taskID":     task.TaskID,
-			"blobNum":    fmt.Sprintf("%02d", task.BlobIndex),
-			"blobDigest": digestShort,
-			"chunkID":    task.ChunkID,
-			"chunkRange": fmt.Sprintf("%d-%d", task.Start, task.End),
-			"chunkSize":  ulog.FormatBytes(task.End - task.Start + 1),
-			"mirrorURL":  task.MirrorURL,
-			"startTime":  time.Now().Format("15:04:05.000"),
-		})
+		ulog.Debugf("线程任务开始: workerID=%s, taskID=%s, blobNum=%s, blobDigest=%s, chunkID=%d, chunkRange=%d-%d, chunkSize=%s, mirrorURL=%s, startTime=%s",
+			fmt.Sprintf("%02d", workerID), task.TaskID, fmt.Sprintf("%02d", task.BlobIndex), digestShort, task.ChunkID,
+			task.Start, task.End, ulog.FormatBytes(task.End-task.Start+1), task.MirrorURL, time.Now().Format("15:04:05.000"))
 
 		result := bcd.downloadChunkWithRetry(ctx, task)
 
@@ -808,19 +680,9 @@ func (bcd *BlobChunkDownloader) chunkDownloadWorker(
 			downloadSpeed = float64(result.Size) / 1024 / 1024 / result.Duration.Seconds()
 		}
 
-		ulog.Debug("线程任务结束", logrus.Fields{
-			"workerID":        fmt.Sprintf("%02d", workerID),
-			"taskID":          task.TaskID,
-			"blobNum":         fmt.Sprintf("%02d", task.BlobIndex),
-			"blobDigest":      digestShort,
-			"chunkID":         task.ChunkID,
-			"mirrorURL":       result.MirrorURL,
-			"downloadStatus":  downloadStatus,
-			"downloadedBytes": ulog.FormatBytes(result.Size),
-			"downloadTime":    result.Duration.String(),
-			"downloadSpeed":   fmt.Sprintf("%.2f MB/s", downloadSpeed),
-			"endTime":         time.Now().Format("15:04:05.000"),
-		})
+		ulog.Debugf("线程任务结束: workerID=%s, taskID=%s, blobNum=%s, blobDigest=%s, chunkID=%d, mirrorURL=%s, downloadStatus=%s, downloadedBytes=%s, downloadTime=%s, downloadSpeed=%.2f MB/s, endTime=%s",
+			fmt.Sprintf("%02d", workerID), task.TaskID, fmt.Sprintf("%02d", task.BlobIndex), digestShort, task.ChunkID,
+			result.MirrorURL, downloadStatus, ulog.FormatBytes(result.Size), result.Duration.String(), downloadSpeed, time.Now().Format("15:04:05.000"))
 
 		select {
 		case resultCh <- result:
@@ -831,18 +693,6 @@ func (bcd *BlobChunkDownloader) chunkDownloadWorker(
 }
 
 // downloadChunkWithRetry 带重试的分片下载
-//
-// 功能：
-// - 对单个分片进行下载尝试，失败时进行最多 MaxRetries 次重试
-// - 每次重试可更新镜源、记录错误类型与耗时，并输出详细日志
-// - 成功后更新镜源性能统计并返回结果；全部失败时返回聚合错误信息
-//
-// 参数：
-// - ctx: 上下文，用于取消与超时控制
-// - task: 分片下载任务，包含 layerDigest、chunkRange、mirrorURL 等信息
-//
-// 返回：
-// - ChunkResult: 包含数据、耗时、镜源、错误等下载结果信息
 func (bcd *BlobChunkDownloader) downloadChunkWithRetry(
 	ctx context.Context,
 	task ChunkDownloadTask,
@@ -860,17 +710,9 @@ func (bcd *BlobChunkDownloader) downloadChunkWithRetry(
 		retryDelaySeconds = config.GetRetryDelay()
 	}
 
-	ulog.Debug("开始分片下载重试机制", logrus.Fields{
-		"taskID":         task.TaskID,
-		"blobNum":        fmt.Sprintf("%02d", task.BlobIndex),
-		"blobDigest":     digestShort,
-		"chunkID":        task.ChunkID,
-		"chunkRange":     fmt.Sprintf("%d-%d", task.Start, task.End),
-		"chunkSize":      ulog.FormatBytes(task.End - task.Start + 1),
-		"originalMirror": originalMirror,
-		"maxRetries":     maxRetries,
-		"startTime":      time.Now().Format("15:04:05.000"),
-	})
+	ulog.Debugf("开始分片下载重试机制: taskID=%s, blobNum=%s, blobDigest=%s, chunkID=%d, chunkRange=%d-%d, chunkSize=%s, originalMirror=%s, maxRetries=%d, startTime=%s",
+		task.TaskID, fmt.Sprintf("%02d", task.BlobIndex), digestShort, task.ChunkID, task.Start, task.End,
+		ulog.FormatBytes(task.End-task.Start+1), originalMirror, maxRetries, time.Now().Format("15:04:05.000"))
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		attemptStart := time.Now()
@@ -881,21 +723,9 @@ func (bcd *BlobChunkDownloader) downloadChunkWithRetry(
 			task.MirrorURL = bcd.balancer.SelectBestMirror()
 			retryDelay := time.Duration(retryDelaySeconds) * time.Second * time.Duration(attempt)
 
-			ulog.Warn("分片下载重试", logrus.Fields{
-				"taskID":     task.TaskID,
-				"blobNum":    fmt.Sprintf("%02d", task.BlobIndex),
-				"blobDigest": digestShort,
-				"chunkID":    task.ChunkID,
-				"chunkRange": fmt.Sprintf("%d-%d", task.Start, task.End),
-				"attempt":    attempt + 1,
-				"maxRetries": maxRetries + 1,
-				"oldMirror":  oldMirror,
-				"newMirror":  task.MirrorURL,
-				"retryDelay": retryDelay.String(),
-				"lastError":  lastErr.Error(),
-				"errorType":  classifyError(lastErr),
-				"retryTime":  time.Now().Format("15:04:05.000"),
-			})
+			ulog.Warnf("分片下载重试: taskID=%s, blobNum=%s, blobDigest=%s, chunkID=%d, chunkRange=%d-%d, attempt=%d, maxRetries=%d, oldMirror=%s, newMirror=%s, retryDelay=%s, lastError=%v, errorType=%s, retryTime=%s",
+				task.TaskID, fmt.Sprintf("%02d", task.BlobIndex), digestShort, task.ChunkID, task.Start, task.End,
+				attempt+1, maxRetries+1, oldMirror, task.MirrorURL, retryDelay.String(), lastErr, classifyError(lastErr), time.Now().Format("15:04:05.000"))
 
 			time.Sleep(retryDelay)
 		}
@@ -903,16 +733,8 @@ func (bcd *BlobChunkDownloader) downloadChunkWithRetry(
 		// 记录网络状态（简化版本，实际可以添加ping测试等）
 		networkLatency := bcd.estimateNetworkLatency(task.MirrorURL)
 
-		ulog.Debug("尝试下载分片", logrus.Fields{
-			"taskID":           task.TaskID,
-			"blobNum":          fmt.Sprintf("%02d", task.BlobIndex),
-			"blobDigest":       digestShort,
-			"chunkID":          task.ChunkID,
-			"attempt":          attempt + 1,
-			"mirrorURL":        task.MirrorURL,
-			"networkLatency":   networkLatency,
-			"attemptStartTime": attemptStart.Format("15:04:05.000"),
-		})
+		ulog.Debugf("尝试下载分片: taskID=%s, blobNum=%s, blobDigest=%s, chunkID=%d, attempt=%d, mirrorURL=%s, networkLatency=%s, attemptStartTime=%s",
+			task.TaskID, fmt.Sprintf("%02d", task.BlobIndex), digestShort, task.ChunkID, attempt+1, task.MirrorURL, networkLatency, attemptStart.Format("15:04:05.000"))
 
 		result := bcd.downloadChunk(ctx, task)
 		attemptDuration := time.Since(attemptStart)
@@ -921,21 +743,9 @@ func (bcd *BlobChunkDownloader) downloadChunkWithRetry(
 			// 成功时记录详细信息
 			speed := float64(result.Size) / result.Duration.Seconds() / (1024 * 1024) // MB/s
 
-			ulog.Info("分片下载成功", logrus.Fields{
-				"taskID":         task.TaskID,
-				"blobNum":        fmt.Sprintf("%02d", task.BlobIndex),
-				"blobDigest":     digestShort,
-				"chunkID":        task.ChunkID,
-				"chunkRange":     fmt.Sprintf("%d-%d", task.Start, task.End),
-				"mirrorURL":      result.MirrorURL,
-				"attempt":        attempt + 1,
-				"downloadSize":   ulog.FormatBytes(result.Size),
-				"duration":       result.Duration.Truncate(time.Millisecond).String(),
-				"speed":          fmt.Sprintf("%.1f MB/s", speed),
-				"networkLatency": networkLatency,
-				"totalAttempts":  attempt + 1,
-				"successTime":    time.Now().Format("15:04:05.000"),
-			})
+			ulog.Infof("分片下载成功: taskID=%s, blobNum=%s, blobDigest=%s, chunkID=%d, chunkRange=%d-%d, mirrorURL=%s, attempt=%d, downloadSize=%s, duration=%s, speed=%.1f MB/s, networkLatency=%s, totalAttempts=%d, successTime=%s",
+				task.TaskID, fmt.Sprintf("%02d", task.BlobIndex), digestShort, task.ChunkID, task.Start, task.End, result.MirrorURL,
+				attempt+1, ulog.FormatBytes(result.Size), result.Duration.Truncate(time.Millisecond).String(), speed, networkLatency, attempt+1, time.Now().Format("15:04:05.000"))
 
 			// 更新镜源性能统计
 			bcd.balancer.UpdateMirrorStats(result.MirrorURL, result.Duration, true)
@@ -947,22 +757,9 @@ func (bcd *BlobChunkDownloader) downloadChunkWithRetry(
 		allErrors = append(allErrors, fmt.Sprintf("Attempt %d: %s", attempt+1, result.Error.Error()))
 		errorType := classifyError(result.Error)
 
-		ulog.Error("分片下载失败", logrus.Fields{
-			"taskID":           task.TaskID,
-			"blobNum":          fmt.Sprintf("%02d", task.BlobIndex),
-			"blobDigest":       digestShort,
-			"chunkID":          task.ChunkID,
-			"chunkRange":       fmt.Sprintf("%d-%d", task.Start, task.End),
-			"mirrorURL":        task.MirrorURL,
-			"attempt":          attempt + 1,
-			"maxRetries":       MaxRetries + 1,
-			"error":            result.Error.Error(),
-			"errorType":        errorType,
-			"attemptDuration":  attemptDuration.Truncate(time.Millisecond).String(),
-			"networkLatency":   networkLatency,
-			"failureTime":      time.Now().Format("15:04:05.000"),
-			"remainingRetries": MaxRetries - attempt,
-		})
+		ulog.Errorf("分片下载失败: taskID=%s, blobNum=%s, blobDigest=%s, chunkID=%d, chunkRange=%d-%d, mirrorURL=%s, attempt=%d, maxRetries=%d, error=%v, errorType=%s, attemptDuration=%s, networkLatency=%s, failureTime=%s, remainingRetries=%d",
+			task.TaskID, fmt.Sprintf("%02d", task.BlobIndex), digestShort, task.ChunkID, task.Start, task.End, task.MirrorURL,
+			attempt+1, MaxRetries+1, result.Error, errorType, attemptDuration.Truncate(time.Millisecond).String(), networkLatency, time.Now().Format("15:04:05.000"), MaxRetries-attempt)
 
 		// 更新镜源性能统计
 		bcd.balancer.UpdateMirrorStats(task.MirrorURL, attemptDuration, false)
@@ -971,21 +768,9 @@ func (bcd *BlobChunkDownloader) downloadChunkWithRetry(
 	// 所有重试都失败了
 	finalError := fmt.Errorf("重试 %d 次后仍失败: %v", MaxRetries, lastErr)
 
-	ulog.Error("分片下载彻底失败", logrus.Fields{
-		"taskID":         task.TaskID,
-		"blobNum":        fmt.Sprintf("%02d", task.BlobIndex),
-		"blobDigest":     digestShort,
-		"chunkID":        task.ChunkID,
-		"chunkRange":     fmt.Sprintf("%d-%d", task.Start, task.End),
-		"originalMirror": originalMirror,
-		"finalMirror":    task.MirrorURL,
-		"totalAttempts":  MaxRetries + 1,
-		"allErrors":      allErrors,
-		"finalError":     finalError.Error(),
-		"finalErrorType": classifyError(lastErr),
-		"totalDuration":  time.Since(time.Now().Add(-time.Duration(MaxRetries+1) * RetryDelay)).String(),
-		"failureTime":    time.Now().Format("15:04:05.000"),
-	})
+	ulog.Errorf("分片下载彻底失败: taskID=%s, blobNum=%s, blobDigest=%s, chunkID=%d, chunkRange=%d-%d, originalMirror=%s, finalMirror=%s, totalAttempts=%d, allErrors=%v, finalError=%v, finalErrorType=%s, totalDuration=%s, failureTime=%s",
+		task.TaskID, fmt.Sprintf("%02d", task.BlobIndex), digestShort, task.ChunkID, task.Start, task.End, originalMirror, task.MirrorURL,
+		MaxRetries+1, allErrors, finalError, classifyError(lastErr), time.Since(time.Now().Add(-time.Duration(MaxRetries+1)*RetryDelay)).String(), time.Now().Format("15:04:05.000"))
 
 	return ChunkResult{
 		ChunkID:   task.ChunkID,
@@ -996,18 +781,6 @@ func (bcd *BlobChunkDownloader) downloadChunkWithRetry(
 }
 
 // downloadChunk 下载单个分片
-//
-// 功能：
-// - 通过连接池获取对应镜源的客户端，执行 Range 请求下载指定区间数据
-// - 校验返回状态码与读取响应数据，更新镜源性能统计
-// - 返回包含数据与耗时的结果；异常时返回错误信息
-//
-// 参数：
-// - ctx: 上下文，用于取消与超时控制
-// - task: 分片下载任务，包含仓库、digest、范围与镜源信息
-//
-// 返回：
-// - ChunkResult: 下载结果（数据、耗时、镜源、错误）
 func (bcd *BlobChunkDownloader) downloadChunk(
 	ctx context.Context,
 	task ChunkDownloadTask,

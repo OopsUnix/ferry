@@ -14,8 +14,6 @@ import (
 	"time"
 
 	ulog "docker-relay-service/internal/utils"
-
-	"github.com/sirupsen/logrus"
 )
 
 // StreamMerger 流式合并器，负责将下载的分片合并为完整的blob
@@ -148,17 +146,6 @@ func (sm *StreamMerger) StartMergeJob(ctx context.Context, layerDigest string, t
 }
 
 // MergeAndStreamToWriter 流式合并并写入输出流
-// 功能：从通道接收chunk并实时写入输出流，支持乱序chunk处理
-// 参数：
-//   - ctx: 上下文控制
-//   - layerDigest: 层文件digest
-//   - totalSize: 总大小
-//   - totalChunks: 总分片数
-//   - chunkCh: 接收chunk的通道
-//   - writer: 输出流（如http.ResponseWriter）
-//   - cacheFile: 缓存文件（同时写入）
-//
-// 返回：错误信息
 func (sm *StreamMerger) MergeAndStreamToWriter(
 	ctx context.Context,
 	layerDigest string,
@@ -171,12 +158,8 @@ func (sm *StreamMerger) MergeAndStreamToWriter(
 	digestShort := layerDigest[:12]
 	startTime := time.Now()
 
-	ulog.Info("开始流式合并Blob分片", logrus.Fields{
-		"layerDigest":   digestShort,
-		"totalSize":     ulog.FormatBytes(totalSize),
-		"totalChunks":   totalChunks,
-		"streamingMode": true,
-	})
+	ulog.Infof("开始流式合并Blob分片: layerDigest=%s, totalSize=%s, totalChunks=%d, streamingMode=%t",
+		digestShort, ulog.FormatBytes(totalSize), totalChunks, true)
 
 	// 创建MultiWriter，同时写入响应和缓存
 	multiWriter := io.MultiWriter(writer, cacheFile)
@@ -190,11 +173,8 @@ func (sm *StreamMerger) MergeAndStreamToWriter(
 	// 处理从通道接收到的chunk
 	for result := range chunkCh {
 		if result.Error != nil {
-			ulog.Error("流式合并时发现chunk下载失败", logrus.Fields{
-				"layerDigest": digestShort,
-				"chunkID":     result.ChunkID,
-				"error":       result.Error.Error(),
-			})
+			ulog.Errorf("流式合并时发现chunk下载失败: layerDigest=%s, chunkID=%d, error=%v",
+				digestShort, result.ChunkID, result.Error)
 			return fmt.Errorf("chunk %d 下载失败: %w", result.ChunkID, result.Error)
 		}
 
@@ -228,13 +208,8 @@ func (sm *StreamMerger) MergeAndStreamToWriter(
 			delete(chunkBuffer, nextChunkID)
 			nextChunkID++
 
-			ulog.Debug("流式写入chunk成功", logrus.Fields{
-				"layerDigest":  digestShort,
-				"chunkID":      nextChunkID - 1,
-				"chunkSize":    ulog.FormatBytes(int64(n)),
-				"writtenBytes": ulog.FormatBytes(writtenBytes),
-				"progress":     fmt.Sprintf("%.1f%%", float64(writtenBytes)*100/float64(totalSize)),
-			})
+			ulog.Debugf("流式写入chunk成功: layerDigest=%s, chunkID=%d, chunkSize=%s, writtenBytes=%s, progress=%.1f%%",
+				digestShort, nextChunkID-1, ulog.FormatBytes(int64(n)), ulog.FormatBytes(writtenBytes), float64(writtenBytes)*100/float64(totalSize))
 		}
 
 		mu.Unlock()
@@ -252,13 +227,8 @@ func (sm *StreamMerger) MergeAndStreamToWriter(
 	totalDuration := time.Since(startTime)
 	avgSpeed := float64(writtenBytes) / totalDuration.Seconds() / (1024 * 1024)
 
-	ulog.Info("流式合并完成", logrus.Fields{
-		"layerDigest":   digestShort,
-		"totalChunks":   totalChunks,
-		"writtenBytes":  ulog.FormatBytes(writtenBytes),
-		"totalDuration": totalDuration.Truncate(time.Millisecond).String(),
-		"avgSpeed":      fmt.Sprintf("%.1f MB/s", avgSpeed),
-	})
+	ulog.Infof("流式合并完成: layerDigest=%s, totalChunks=%d, writtenBytes=%s, totalDuration=%s, avgSpeed=%.1f MB/s",
+		digestShort, totalChunks, ulog.FormatBytes(writtenBytes), totalDuration.Truncate(time.Millisecond).String(), avgSpeed)
 
 	return nil
 }
@@ -455,15 +425,9 @@ func (sm *StreamMerger) mergeChunksWithData(ctx context.Context, job *MergeJob) 
 	digestShort := job.LayerDigest[:12]
 	startTime := time.Now()
 
-	ulog.Info("开始合并Blob分片", logrus.Fields{
-		"layerDigest": digestShort,
-		"totalSize":   ulog.FormatBytes(job.TotalSize),
-		"totalChunks": len(job.chunkData),
-		"tempPath":    job.TempPath,
-		"outputPath":  job.OutputPath,
-		"bufferSize":  ulog.FormatBytes(int64(sm.bufferSize)),
-		"startTime":   startTime.Format("15:04:05.000"),
-	})
+	ulog.Infof("开始合并Blob分片: layerDigest=%s, totalSize=%s, totalChunks=%d, tempPath=%s, outputPath=%s, bufferSize=%s, startTime=%s",
+		digestShort, ulog.FormatBytes(job.TotalSize), len(job.chunkData), job.TempPath, job.OutputPath,
+		ulog.FormatBytes(int64(sm.bufferSize)), startTime.Format("15:04:05.000"))
 
 	job.mu.Lock()
 	job.Status = MergeStatusRunning
@@ -488,34 +452,21 @@ func (sm *StreamMerger) mergeChunksWithData(ctx context.Context, job *MergeJob) 
 					stats.AverageSpeed = (stats.AverageSpeed*float64(stats.CompletedJobs-1) + speed) / float64(stats.CompletedJobs)
 				}
 
-				ulog.Info("Blob分片合并完成", logrus.Fields{
-					"layerDigest":   digestShort,
-					"totalSize":     ulog.FormatBytes(job.TotalSize),
-					"duration":      duration.Truncate(time.Millisecond).String(),
-					"mergeSpeed":    fmt.Sprintf("%.1f MB/s", float64(job.TotalSize)/duration.Seconds()/(1024*1024)),
-					"outputPath":    job.OutputPath,
-					"completedTime": time.Now().Format("15:04:05.000"),
-				})
+				ulog.Infof("Blob分片合并完成: layerDigest=%s, totalSize=%s, duration=%s, mergeSpeed=%.1f MB/s, outputPath=%s, completedTime=%s",
+					digestShort, ulog.FormatBytes(job.TotalSize), duration.Truncate(time.Millisecond).String(),
+					float64(job.TotalSize)/duration.Seconds()/(1024*1024), job.OutputPath, time.Now().Format("15:04:05.000"))
 			} else {
 				stats.FailedJobs++
 
-				ulog.Error("Blob分片合并失败", logrus.Fields{
-					"layerDigest": digestShort,
-					"totalSize":   ulog.FormatBytes(job.TotalSize),
-					"duration":    duration.Truncate(time.Millisecond).String(),
-					"error":       job.Error.Error(),
-					"tempPath":    job.TempPath,
-					"failureTime": time.Now().Format("15:04:05.000"),
-				})
+				ulog.Errorf("Blob分片合并失败: layerDigest=%s, totalSize=%s, duration=%s, error=%v, tempPath=%s, failureTime=%s",
+					digestShort, ulog.FormatBytes(job.TotalSize), duration.Truncate(time.Millisecond).String(),
+					job.Error, job.TempPath, time.Now().Format("15:04:05.000"))
 			}
 		})
 	}()
 
 	// 创建临时文件
-	ulog.Debug("创建临时合并文件", logrus.Fields{
-		"layerDigest": digestShort,
-		"tempPath":    job.TempPath,
-	})
+	ulog.Debugf("创建临时合并文件: layerDigest=%s, tempPath=%s", digestShort, job.TempPath)
 
 	tempFile, err := os.Create(job.TempPath)
 	if err != nil {
@@ -526,26 +477,19 @@ func (sm *StreamMerger) mergeChunksWithData(ctx context.Context, job *MergeJob) 
 
 	// 预分配文件空间
 	if err := tempFile.Truncate(job.TotalSize); err != nil {
-		ulog.Warn("预分配文件空间失败", logrus.Fields{
-			"layerDigest": digestShort,
-			"totalSize":   ulog.FormatBytes(job.TotalSize),
-			"error":       err.Error(),
-		})
+		ulog.Warnf("预分配文件空间失败: layerDigest=%s, totalSize=%s, error=%v",
+			digestShort, ulog.FormatBytes(job.TotalSize), err)
 	} else {
-		ulog.Debug("预分配文件空间成功", logrus.Fields{
-			"layerDigest": digestShort,
-			"totalSize":   ulog.FormatBytes(job.TotalSize),
-		})
+		ulog.Debugf("预分配文件空间成功: layerDigest=%s, totalSize=%s",
+			digestShort, ulog.FormatBytes(job.TotalSize))
 	}
 
 	// 创建缓冲写入器
 	writer := bufio.NewWriterSize(tempFile, sm.bufferSize)
 	defer writer.Flush()
 
-	ulog.Debug("开始顺序合并分片数据", logrus.Fields{
-		"layerDigest": digestShort,
-		"bufferSize":  ulog.FormatBytes(int64(sm.bufferSize)),
-	})
+	ulog.Debugf("开始顺序合并分片数据: layerDigest=%s, bufferSize=%s",
+		digestShort, ulog.FormatBytes(int64(sm.bufferSize)))
 
 	// 按ChunkID顺序合并分片
 	if err := sm.mergeChunksDataSequentially(ctx, job, writer); err != nil {
@@ -554,9 +498,7 @@ func (sm *StreamMerger) mergeChunksWithData(ctx context.Context, job *MergeJob) 
 	}
 
 	// 刷新缓冲区
-	ulog.Debug("刷新写入缓冲区", logrus.Fields{
-		"layerDigest": digestShort,
-	})
+	ulog.Debugf("刷新写入缓冲区: layerDigest=%s", digestShort)
 
 	if err := writer.Flush(); err != nil {
 		sm.setJobError(job, fmt.Errorf("刷新缓冲区失败: %v", err))
@@ -567,10 +509,7 @@ func (sm *StreamMerger) mergeChunksWithData(ctx context.Context, job *MergeJob) 
 	tempFile.Close()
 
 	// 验证文件完整性
-	ulog.Debug("验证合并文件完整性", logrus.Fields{
-		"layerDigest": digestShort,
-		"tempPath":    job.TempPath,
-	})
+	ulog.Debugf("验证合并文件完整性: layerDigest=%s, tempPath=%s", digestShort, job.TempPath)
 
 	if err := sm.verifyFileIntegrity(job); err != nil {
 		sm.setJobError(job, err)
@@ -578,11 +517,8 @@ func (sm *StreamMerger) mergeChunksWithData(ctx context.Context, job *MergeJob) 
 	}
 
 	// 移动到最终位置
-	ulog.Debug("移动文件到最终位置", logrus.Fields{
-		"layerDigest": digestShort,
-		"tempPath":    job.TempPath,
-		"outputPath":  job.OutputPath,
-	})
+	ulog.Debugf("移动文件到最终位置: layerDigest=%s, tempPath=%s, outputPath=%s",
+		digestShort, job.TempPath, job.OutputPath)
 
 	if err := os.Rename(job.TempPath, job.OutputPath); err != nil {
 		sm.setJobError(job, fmt.Errorf("移动文件失败: %v", err))
@@ -607,13 +543,8 @@ func (sm *StreamMerger) mergeChunksDataSequentially(ctx context.Context, job *Me
 	}
 	sort.Ints(chunkIDs)
 
-	ulog.Info("开始顺序合并分片数据", logrus.Fields{
-		"layerDigest": digestShort,
-		"totalChunks": len(chunkIDs),
-		"totalSize":   ulog.FormatBytes(job.TotalSize),
-		"chunkOrder":  fmt.Sprintf("%v", chunkIDs),
-		"startTime":   time.Now().Format("15:04:05.000"),
-	})
+	ulog.Infof("开始顺序合并分片数据: layerDigest=%s, totalChunks=%d, totalSize=%s, chunkOrder=%v, startTime=%s",
+		digestShort, len(chunkIDs), ulog.FormatBytes(job.TotalSize), chunkIDs, time.Now().Format("15:04:05.000"))
 
 	var mergedBytes int64
 	startTime := time.Now()
@@ -621,14 +552,8 @@ func (sm *StreamMerger) mergeChunksDataSequentially(ctx context.Context, job *Me
 	for i, chunkID := range chunkIDs {
 		select {
 		case <-ctx.Done():
-			ulog.Warn("分片合并被取消", logrus.Fields{
-				"layerDigest":     digestShort,
-				"chunkID":         chunkID,
-				"processedChunks": i,
-				"totalChunks":     len(chunkIDs),
-				"mergedBytes":     ulog.FormatBytes(mergedBytes),
-				"reason":          "context cancelled",
-			})
+			ulog.Warnf("分片合并被取消: layerDigest=%s, chunkID=%d, processedChunks=%d, totalChunks=%d, mergedBytes=%s, reason=%s",
+				digestShort, chunkID, i, len(chunkIDs), ulog.FormatBytes(mergedBytes), "context cancelled")
 			return ctx.Err()
 		default:
 		}
@@ -636,13 +561,8 @@ func (sm *StreamMerger) mergeChunksDataSequentially(ctx context.Context, job *Me
 		// 获取分片数据
 		data, exists := job.chunkData[chunkID]
 		if !exists {
-			ulog.Error("分片数据不存在", logrus.Fields{
-				"layerDigest": digestShort,
-				"chunkID":     chunkID,
-				"chunkIndex":  i,
-				"totalChunks": len(chunkIDs),
-				"error":       "chunk data missing",
-			})
+			ulog.Errorf("分片数据不存在: layerDigest=%s, chunkID=%d, chunkIndex=%d, totalChunks=%d, error=%s",
+				digestShort, chunkID, i, len(chunkIDs), "chunk data missing")
 			return fmt.Errorf("分片 %d 数据不存在", chunkID)
 		}
 
@@ -650,14 +570,8 @@ func (sm *StreamMerger) mergeChunksDataSequentially(ctx context.Context, job *Me
 
 		// 写入分片数据
 		if _, err := writer.Write(data); err != nil {
-			ulog.Error("写入分片数据失败", logrus.Fields{
-				"layerDigest": digestShort,
-				"chunkID":     chunkID,
-				"chunkIndex":  i,
-				"chunkSize":   ulog.FormatBytes(int64(len(data))),
-				"error":       err.Error(),
-				"duration":    time.Since(chunkStartTime).String(),
-			})
+			ulog.Errorf("写入分片数据失败: layerDigest=%s, chunkID=%d, chunkIndex=%d, chunkSize=%s, error=%v, duration=%s",
+				digestShort, chunkID, i, ulog.FormatBytes(int64(len(data))), err, time.Since(chunkStartTime).String())
 			return fmt.Errorf("写入分片 %d 数据失败: %v", chunkID, err)
 		}
 
@@ -671,35 +585,19 @@ func (sm *StreamMerger) mergeChunksDataSequentially(ctx context.Context, job *Me
 		job.mu.Unlock()
 
 		// 记录分片合并成功
-		ulog.Debug("分片合并成功", logrus.Fields{
-			"layerDigest":   digestShort,
-			"chunkID":       chunkID,
-			"chunkIndex":    i + 1,
-			"totalChunks":   len(chunkIDs),
-			"chunkSize":     ulog.FormatBytes(int64(len(data))),
-			"mergedBytes":   ulog.FormatBytes(mergedBytes),
-			"totalSize":     ulog.FormatBytes(job.TotalSize),
-			"progress":      fmt.Sprintf("%.1f%%", float64(currentProgress)*100/float64(job.TotalSize)),
-			"chunkDuration": chunkDuration.String(),
-			"writeSpeed":    fmt.Sprintf("%.2f MB/s", float64(len(data))/1024/1024/chunkDuration.Seconds()),
-		})
+		ulog.Debugf("分片合并成功: layerDigest=%s, chunkID=%d, chunkIndex=%d, totalChunks=%d, chunkSize=%s, mergedBytes=%s, totalSize=%s, progress=%.1f%%, chunkDuration=%s, writeSpeed=%.2f MB/s",
+			digestShort, chunkID, i+1, len(chunkIDs), ulog.FormatBytes(int64(len(data))), ulog.FormatBytes(mergedBytes),
+			ulog.FormatBytes(job.TotalSize), float64(currentProgress)*100/float64(job.TotalSize), chunkDuration.String(),
+			float64(len(data))/1024/1024/chunkDuration.Seconds())
 
 		// 每10个分片或每秒记录一次进度
 		if (i+1)%10 == 0 || time.Since(startTime) > time.Second {
 			elapsed := time.Since(startTime)
 			avgSpeed := float64(mergedBytes) / 1024 / 1024 / elapsed.Seconds()
 
-			ulog.Info("分片合并进度", logrus.Fields{
-				"layerDigest":     digestShort,
-				"processedChunks": i + 1,
-				"totalChunks":     len(chunkIDs),
-				"mergedBytes":     ulog.FormatBytes(mergedBytes),
-				"totalSize":       ulog.FormatBytes(job.TotalSize),
-				"progress":        fmt.Sprintf("%.1f%%", float64(currentProgress)*100/float64(job.TotalSize)),
-				"elapsed":         elapsed.String(),
-				"avgSpeed":        fmt.Sprintf("%.2f MB/s", avgSpeed),
-				"eta":             fmt.Sprintf("%.1fs", float64(job.TotalSize-currentProgress)/1024/1024/avgSpeed),
-			})
+			ulog.Infof("分片合并进度: layerDigest=%s, processedChunks=%d, totalChunks=%d, mergedBytes=%s, totalSize=%s, progress=%.1f%%, elapsed=%s, avgSpeed=%.2f MB/s, eta=%.1fs",
+				digestShort, i+1, len(chunkIDs), ulog.FormatBytes(mergedBytes), ulog.FormatBytes(job.TotalSize),
+				float64(currentProgress)*100/float64(job.TotalSize), elapsed.String(), avgSpeed, float64(job.TotalSize-currentProgress)/1024/1024/avgSpeed)
 			startTime = time.Now() // 重置计时器
 		}
 	}
@@ -707,15 +605,9 @@ func (sm *StreamMerger) mergeChunksDataSequentially(ctx context.Context, job *Me
 	totalDuration := time.Since(startTime)
 	finalSpeed := float64(mergedBytes) / 1024 / 1024 / totalDuration.Seconds()
 
-	ulog.Info("分片数据合并完成", logrus.Fields{
-		"layerDigest":   digestShort,
-		"totalChunks":   len(chunkIDs),
-		"mergedBytes":   ulog.FormatBytes(mergedBytes),
-		"totalSize":     ulog.FormatBytes(job.TotalSize),
-		"duration":      totalDuration.String(),
-		"avgSpeed":      fmt.Sprintf("%.2f MB/s", finalSpeed),
-		"completedTime": time.Now().Format("15:04:05.000"),
-	})
+	ulog.Infof("分片数据合并完成: layerDigest=%s, totalChunks=%d, mergedBytes=%s, totalSize=%s, duration=%s, avgSpeed=%.2f MB/s, completedTime=%s",
+		digestShort, len(chunkIDs), ulog.FormatBytes(mergedBytes), ulog.FormatBytes(job.TotalSize),
+		totalDuration.String(), finalSpeed, time.Now().Format("15:04:05.000"))
 
 	return nil
 }

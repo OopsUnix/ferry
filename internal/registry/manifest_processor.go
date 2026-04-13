@@ -10,8 +10,6 @@ import (
 	"time"
 
 	ulog "docker-relay-service/internal/utils"
-
-	"github.com/sirupsen/logrus"
 )
 
 // BlobInfo Blob信息结构体
@@ -56,7 +54,7 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 	ctx context.Context,
 	repo, tag string,
 ) (*ImageManifestInfo, error) {
-	ulog.Info("开始处理镜像请求", logrus.Fields{"repository": repo, "tag": tag})
+	ulog.Infof("开始处理镜像请求: repository=%s, tag=%s", repo, tag)
 
 	// 1. 尝试从多个镜源获取manifest
 	var manifestData []byte
@@ -64,23 +62,23 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 	var err error
 
 	for _, mirror := range mp.mirrors {
-		ulog.Debug("尝试从镜源获取manifest", logrus.Fields{"mirror": mirror})
+		ulog.Debugf("尝试从镜源获取manifest: mirror=%s", mirror)
 
 		resp, digest, getErr := mp.client.GetManifest(ctx, mirror, repo, tag)
 		if getErr != nil {
-			ulog.Warn("从镜源获取manifest失败", logrus.Fields{"mirror": mirror, "error": getErr})
+			ulog.Warnf("从镜源获取manifest失败: mirror=%s, error=%v", mirror, getErr)
 			continue
 		}
 		defer resp.Body.Close()
 
 		manifestData, err = io.ReadAll(resp.Body)
 		if err != nil {
-			ulog.Warn("读取manifest数据失败", logrus.Fields{"mirror": mirror, "error": err})
+			ulog.Warnf("读取manifest数据失败: mirror=%s, error=%v", mirror, err)
 			continue
 		}
 
 		manifestDigest = digest
-		ulog.Info("成功从镜源获取manifest", logrus.Fields{"mirror": mirror, "digest": digest})
+		ulog.Infof("成功从镜源获取manifest: mirror=%s, digest=%s", mirror, digest)
 		break
 	}
 
@@ -94,7 +92,7 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 		return nil, fmt.Errorf("解析manifest失败: %v", err)
 	}
 
-	ulog.Info("成功解析manifest", logrus.Fields{"layers": len(manifest.Layers)})
+	ulog.Infof("成功解析manifest: layers=%d", len(manifest.Layers))
 
 	// 3. 检查本地缓存并构建blob信息
 	blobs := make([]BlobInfo, len(manifest.Layers))
@@ -118,29 +116,18 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 			cachedSize += layer.Size
 		}
 
-		ulog.Debug("Blob缓存检查", logrus.Fields{
-			"digest": layer.Digest,
-			"cached": exists,
-		})
+		ulog.Debugf("Blob缓存检查: digest=%s, cached=%t", layer.Digest, exists)
 	}
 
 	// 输出详细的镜像信息
-	ulog.Debug("镜像信息", logrus.Fields{
-		"repository": repo,
-		"tag":        tag,
-		"platform":   "linux/amd64", // 默认平台，后续可从manifest中解析
-		"size":       ulog.FormatBytes(totalSize),
-		"totalLayer": len(manifest.Layers),
-	})
+	ulog.Debugf("镜像信息: repository=%s, tag=%s, platform=%s, size=%s, totalLayer=%d",
+		repo, tag, "linux/amd64", ulog.FormatBytes(totalSize), len(manifest.Layers))
 
 	// 输出Blob文件详细信息
 	ulog.Debug("Blob文件信息:")
 	for i, blob := range blobs {
 		// 完整digest与人类可读大小
-		ulog.Debug(fmt.Sprintf("Blob %02d", i+1), logrus.Fields{
-			"digest": blob.Digest,
-			"size":   ulog.FormatBytes(blob.Size),
-		})
+		ulog.Debugf("Blob %02d: digest=%s, size=%s", i+1, blob.Digest, ulog.FormatBytes(blob.Size))
 	}
 
 	result := &ImageManifestInfo{
@@ -152,12 +139,8 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 		CachedSize: cachedSize,
 	}
 
-	ulog.Info("Manifest处理完成", logrus.Fields{
-		"totalBlobs":   len(blobs),
-		"totalSize":    totalSize,
-		"cachedSize":   cachedSize,
-		"cacheHitRate": fmt.Sprintf("%.2f%%", float64(cachedSize)/float64(totalSize)*100),
-	})
+	ulog.Infof("Manifest处理完成: totalBlobs=%d, totalSize=%d, cachedSize=%d, cacheHitRate=%.2f%%",
+		len(blobs), totalSize, cachedSize, float64(cachedSize)/float64(totalSize)*100)
 
 	return result, nil
 }
@@ -171,11 +154,8 @@ func (mp *ManifestProcessor) checkCacheExists(cachePath string, expectedSize int
 
 	// 检查文件大小是否匹配
 	if info.Size() != expectedSize {
-		ulog.Warn("缓存文件大小不匹配", logrus.Fields{
-			"path":     cachePath,
-			"expected": expectedSize,
-			"actual":   info.Size(),
-		})
+		ulog.Warnf("缓存文件大小不匹配: path=%s, expected=%d, actual=%d",
+			cachePath, expectedSize, info.Size())
 		return false
 	}
 
