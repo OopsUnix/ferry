@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"flag"
@@ -59,13 +60,9 @@ func main() {
 		listenAddr  = flag.String("listen", "", "service listen address")
 		mirrorsPath = flag.String("mirrors", "./mirrors.txt", "path to mirrors.txt")
 		accel       = flag.Bool("accelerate", true, "enable server-side acceleration")
+		best        = flag.Bool("best", true, "check mirror availability on startup")
+		workers     = flag.Int("workers", 6, "concurrency for initial health scan")
 	)
-	// 忽略不再使用的参数以通过编译
-	flag.Duration("timeout", 0, "unused")
-	flag.Int("workers", 6, "unused")
-	flag.Bool("best", true, "unused")
-	flag.String("mirror", "", "unused")
-
 	flag.Parse()
 
 	runStartupCheck(*configPath)
@@ -93,21 +90,30 @@ func main() {
 			os.Exit(1)
 		}
 		isHTTPS = true
-		ulog.Info(fmt.Sprintf("SSL 校验成功，以 HTTPS 模式启动 (域名: %s)", cfg.Server.Domain))
 	}
 
+	// 初始化日志
 	ulog.InitLoggerWithConfig(ulog.LogConfig{Level: cfg.Log.Level, File: cfg.Log.File})
+	ulog.Info("日志系统初始化完成")
+
+	if isHTTPS {
+		ulog.Infof("SSL 校验成功，以 HTTPS 模式启动 (域名: %s)", cfg.Server.Domain)
+	}
 
 	// 镜源初始化
 	if cfg.HubMirror.Enabled {
 		config.InitMirrorPool(&cfg.HubMirror)
 	}
-	mirrors, _ := config.LoadMirrors(*mirrorsPath)
+	mirrors, lerr := config.LoadMirrors(*mirrorsPath)
+	if lerr != nil {
+		ulog.Warnf("无法加载镜源文件 %s: %v, 将使用默认源", *mirrorsPath, lerr)
+	}
 	if len(mirrors) == 0 {
 		mirrors = []string{"https://registry-1.docker.io"}
 	}
-	base := mirrors[0]
+	ulog.Infof("加载了 %d 个镜源进行测速基准评估", len(mirrors))
 
+	base := mirrors[0]
 	client := registry.NewWithTimeout(30 * time.Second)
 	stats := monitoring.NewStatsCollector()
 
@@ -117,6 +123,11 @@ func main() {
 
 	multiMirrorSvc := serviceHandler.GetMultiMirrorService()
 	adminHandler := admin.NewHandler(stats, base, *listenAddr, multiMirrorSvc)
+
+	// 启动镜像基准测试 (集成在 MultiMirrorService 中)
+	if *best && multiMirrorSvc != nil {
+		multiMirrorSvc.InitialProbe(context.Background(), *workers)
+	}
 
 	// 统一路由
 	finalMux := http.NewServeMux()
@@ -130,12 +141,12 @@ func main() {
 		// 启动全协议 HTTPS 并支持重定向
 		err := startHTTPSWithRedirect(*listenAddr, handler, certPath, keyPath, cfg.Server.Domain)
 		if err != nil {
-			ulog.Fatal(fmt.Sprintf("服务器启动失败: %v", err))
+			ulog.Fatalf("服务器启动失败: %v", err)
 		}
 	} else {
-		ulog.Info(fmt.Sprintf("正在启动 HTTP 服务于 %s", *listenAddr))
+		ulog.Infof("正在启动 HTTP 服务于 %s", *listenAddr)
 		if err := http.ListenAndServe(*listenAddr, handler); err != nil {
-			ulog.Fatal(fmt.Sprintf("HTTP 服务出错: %v", err))
+			ulog.Fatalf("HTTP 服务出错: %v", err)
 		}
 	}
 }
@@ -157,7 +168,7 @@ func startHTTPSWithRedirect(addr string, handler http.Handler, certFile, keyFile
 		return err
 	}
 
-	ulog.Info(fmt.Sprintf("HTTPS 服务已在 %s 就绪，支持自动重定向", addr))
+	ulog.Infof("HTTPS 服务已在 %s 就绪，支持自动重定向", addr)
 
 	// 创建一个用于分发 TLS 连接的 chan listener
 	tlsListener := &chanListener{
@@ -201,7 +212,7 @@ func startHTTPSWithRedirect(addr string, handler http.Handler, certFile, keyFile
 }
 
 func handleHTTPRedirect(conn net.Conn, domain string) {
-	ulog.Info(fmt.Sprintf("检测到来自 %s 的纯 HTTP 请求，重定向到 HTTPS", conn.RemoteAddr()))
+	ulog.Infof("检测到来自 %s 的纯 HTTP 请求，重定向到 HTTPS", conn.RemoteAddr())
 	_, port, _ := net.SplitHostPort(conn.LocalAddr().String())
 	location := fmt.Sprintf("https://%s:%s/", domain, port)
 	if port == "443" {
@@ -266,6 +277,6 @@ func logRequests(next http.Handler) http.Handler {
 			ip = r.RemoteAddr
 		}
 
-		ulog.Info(fmt.Sprintf("[%s] %s %s %v", ip, r.Method, path, time.Since(start)))
+		ulog.Infof("[%s] %s %s %v", ip, r.Method, path, time.Since(start))
 	})
 }

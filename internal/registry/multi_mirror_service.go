@@ -794,6 +794,79 @@ type ImageDownloadResult struct {
 	Error        error             `json:"error,omitempty"`
 }
 
+// InitialProbe 执行启动时的镜源可用性基准检测
+func (mms *MultiMirrorService) InitialProbe(ctx context.Context, workers int) {
+	mirrors := mms.config.MirrorURLs
+	ulog.Infof("开始运行启动基准测速，并发工作线程: %d, 检查 %d 个镜源...", workers, len(mirrors))
+
+	type result struct {
+		mirror   string
+		code     int
+		duration time.Duration
+		err      error
+	}
+
+	if workers <= 0 {
+		workers = 1
+	}
+	sem := make(chan struct{}, workers)
+	results := make(chan result, len(mirrors))
+
+	for _, m := range mirrors {
+		m := m
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem }()
+			start := time.Now()
+
+			// 使用连接池中的客户端
+			client, err := mms.connectionPool.GetClient(m)
+			if err != nil {
+				results <- result{mirror: m, err: err}
+				return
+			}
+			defer mms.connectionPool.ReturnClient(m, client)
+
+			// 1. Ping 检查
+			pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			code, err := client.PingV2(pingCtx, m)
+			if err != nil || (code != 200 && code != 401) {
+				results <- result{mirror: m, code: code, err: err}
+				return
+			}
+
+			// 2. 拉取 Manifest 测速 (使用 library/alpine:latest)
+			benchCtx, cancel2 := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel2()
+			resp, _, berr := client.GetManifest(benchCtx, m, "library/alpine", "latest")
+			duration := time.Since(start)
+			if berr == nil && resp != nil {
+				resp.Body.Close()
+				results <- result{mirror: m, code: code, duration: duration, err: nil}
+			} else {
+				results <- result{mirror: m, code: code, duration: duration, err: berr}
+			}
+		}()
+	}
+
+	availableCount := 0
+	for i := 0; i < len(mirrors); i++ {
+		r := <-results
+		available := (r.code == 200 || r.code == 401)
+		if available {
+			availableCount++
+			ulog.Infof("镜源可用性通过: mirror=%-30s code=%d delay=%v", r.mirror, r.code, r.duration.Truncate(time.Millisecond))
+			mms.UpdateMirrorStats(r.mirror, r.duration, true)
+		} else {
+			ulog.Warnf("镜源不可用: mirror=%-30s code=%d error=%v", r.mirror, r.code, r.err)
+			mms.UpdateMirrorStats(r.mirror, 0, false)
+		}
+	}
+
+	ulog.Infof("启动检查完成: %d/%d 个镜源可用", availableCount, len(mirrors))
+}
+
 // UpdateMirrorStats 更新镜源性能统计数据（公开方法，供外部初始化或手动更新）
 func (mms *MultiMirrorService) UpdateMirrorStats(mirrorURL string, duration time.Duration, success bool) {
 	if mms.blobDownloader != nil {
