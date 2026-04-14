@@ -5,6 +5,7 @@ package service
 import (
 	"bufio"
 	"context"
+	ulog "docker-relay-service/internal/utils"
 	"fmt"
 	"io"
 	"net/http"
@@ -101,11 +102,17 @@ func (sm *StreamMerger) MergeAndStreamToWriter(ctx context.Context, layerDigest 
 	nextChunkID := 0
 	var totalWritten int64
 
+	ulog.Debugf("Stream Merger: Starting merge for %s... (Total: %d chunks, %s)", 
+		layerDigest[:12], totalChunks, ulog.FormatBytes(totalSize))
+
 	for result := range chunkCh {
 		if result.Error != nil {
+			ulog.Errorf("Stream Merger: Chunk [%02d] download failed: %v", result.ChunkID, result.Error)
 			return result.Error
 		}
+		
 		chunkBuffer[result.ChunkID] = result.Data
+		ulog.Debugf("Stream Merger: Received Chunk [%02d] from %s", result.ChunkID, result.MirrorURL)
 
 		// 按序写入
 		for {
@@ -113,6 +120,8 @@ func (sm *StreamMerger) MergeAndStreamToWriter(ctx context.Context, layerDigest 
 			if !exists {
 				break
 			}
+			
+			ulog.Debugf("Stream Merger: Writing Chunk [%02d] to stream", nextChunkID)
 			n, err := multiWriter.Write(data)
 			if err != nil {
 				return err
@@ -134,6 +143,9 @@ func (sm *StreamMerger) MergeAndStreamToWriter(ctx context.Context, layerDigest 
 		return fmt.Errorf("总长度不匹配: 写入 %d 字节, 期待 %d 字节", totalWritten, totalSize)
 	}
 
+	ulog.Debugf("Stream Merger: Completed merge for %s. Total written: %s", 
+		layerDigest[:12], ulog.FormatBytes(totalWritten))
+
 	return nil
 }
 
@@ -141,6 +153,10 @@ func (sm *StreamMerger) StartMergeJobWithData(ctx context.Context, layerDigest s
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	if job, exists := sm.activeJobs[layerDigest]; exists { return job, nil }
+	
+	ulog.Debugf("Stream Merger: Starting background merge job for %s... (Total size: %s)", 
+		layerDigest[:12], ulog.FormatBytes(totalSize))
+		
 	job := &MergeJob{
 		LayerDigest: layerDigest,
 		TotalSize:   totalSize,
@@ -162,23 +178,43 @@ func (sm *StreamMerger) mergeChunksWithData(ctx context.Context, job *MergeJob) 
 		delete(sm.activeJobs, job.LayerDigest)
 		sm.mu.Unlock()
 	}()
+	
 	tempFile, err := os.Create(job.TempPath)
-	if err != nil { sm.setJobError(job, err); return }
+	if err != nil { 
+		ulog.Errorf("Stream Merger: Failed to create temp file %s: %v", job.TempPath, err)
+		sm.setJobError(job, err); 
+		return 
+	}
 	defer tempFile.Close()
+	
 	writer := bufio.NewWriterSize(tempFile, sm.bufferSize)
 	ids := make([]int, 0, len(job.chunkData))
 	for id := range job.chunkData { ids = append(ids, id) }
 	sort.Ints(ids)
+	
 	for _, id := range ids {
-		if _, err := writer.Write(job.chunkData[id]); err != nil { sm.setJobError(job, err); return }
+		ulog.Debugf("Stream Merger (Job): Writing Chunk [%02d] to file", id)
+		if _, err := writer.Write(job.chunkData[id]); err != nil { 
+			ulog.Errorf("Stream Merger (Job): Failed to write chunk [%02d]: %v", id, err)
+			sm.setJobError(job, err); 
+			return 
+		}
 	}
 	writer.Flush()
 	tempFile.Close()
-	if err := sm.verifyFileIntegrity(job); err != nil { sm.setJobError(job, err); return }
+	
+	if err := sm.verifyFileIntegrity(job); err != nil { 
+		ulog.Errorf("Stream Merger (Job): Integrity check failed for %s: %v", job.LayerDigest[:12], err)
+		sm.setJobError(job, err); 
+		return 
+	}
+	
 	os.Rename(job.TempPath, job.OutputPath)
 	job.mu.Lock()
 	job.Status = MergeStatusCompleted
 	job.mu.Unlock()
+	
+	ulog.Debugf("Stream Merger (Job): Completed background merge for %s", job.LayerDigest[:12])
 }
 
 func (sm *StreamMerger) verifyFileIntegrity(job *MergeJob) error {

@@ -118,6 +118,7 @@ func (mb *MirrorBalancer) UpdateMirrorStats(mirrorURL string, duration time.Dura
 		perf.ConsecutiveFailures++
 		if perf.ConsecutiveFailures >= 5 {
 			perf.DisabledUntil = time.Now().Add(24 * time.Hour)
+			ulog.Warnf("Mirror Circuit Breaker: %s 连续失败 %d 次，熔断 24 小时", mirrorURL, perf.ConsecutiveFailures)
 		}
 	}
 	if perf.AvgDuration == 0 {
@@ -261,7 +262,9 @@ func (bcd *BlobChunkDownloader) downloadChunkWithRetry(ctx context.Context, task
 	var lastErr error
 	for i := 0; i <= MaxRetries; i++ {
 		if i > 0 {
+			oldMirror := task.MirrorURL
 			task.MirrorURL = bcd.balancer.SelectBestMirror()
+			ulog.Debugf("Retrying Chunk [%02d] (Attempt %d/%d): Switching from %s to %s", task.ChunkID, i, MaxRetries, oldMirror, task.MirrorURL)
 			time.Sleep(time.Duration(i) * time.Second)
 		}
 		res := bcd.downloadChunk(ctx, task)
@@ -270,6 +273,7 @@ func (bcd *BlobChunkDownloader) downloadChunkWithRetry(ctx context.Context, task
 			return res
 		}
 		lastErr = res.Error
+		ulog.Debugf("Chunk [%02d] failed on %s: %v", task.ChunkID, task.MirrorURL, res.Error)
 		bcd.balancer.UpdateMirrorStats(task.MirrorURL, res.Duration, false)
 	}
 	return ChunkResult{ChunkID: task.ChunkID, Error: lastErr, MirrorURL: task.MirrorURL}
@@ -277,6 +281,7 @@ func (bcd *BlobChunkDownloader) downloadChunkWithRetry(ctx context.Context, task
 
 func (bcd *BlobChunkDownloader) downloadChunk(ctx context.Context, task ChunkDownloadTask) ChunkResult {
 	start := time.Now()
+	ulog.Debugf("GET Chunk [%02d] | Range: %s | Mirror: %s", task.ChunkID, task.RangeHeader, task.MirrorURL)
 	c, err := bcd.connectionPool.GetClient(task.MirrorURL)
 	if err != nil {
 		return ChunkResult{ChunkID: task.ChunkID, Error: err, Duration: time.Since(start), MirrorURL: task.MirrorURL}
@@ -315,7 +320,11 @@ func (bcd *BlobChunkDownloader) downloadChunk(ctx context.Context, task ChunkDow
 		}
 	}
 
-	return ChunkResult{ChunkID: task.ChunkID, Data: data, Duration: time.Since(start), MirrorURL: task.MirrorURL, Size: int64(len(data))}
+	duration := time.Since(start)
+	ulog.Debugf("COMPLETED Chunk [%02d] | Size: %s | Duration: %v | Mirror: %s", 
+		task.ChunkID, ulog.FormatBytes(int64(len(data))), duration.Truncate(time.Millisecond), task.MirrorURL)
+
+	return ChunkResult{ChunkID: task.ChunkID, Data: data, Duration: duration, MirrorURL: task.MirrorURL, Size: int64(len(data))}
 }
 
 func (bcd *BlobChunkDownloader) DownloadBlobChunksStreaming(ctx context.Context, repo string, blobInfo model.BlobInfo, chunks []BlobChunk, chunkCh chan<- ChunkResult) error {
