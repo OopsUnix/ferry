@@ -1,4 +1,6 @@
-package registry
+// client.go 封装了与上游 Docker Registry 交互的 HTTP 客户端，支持 Bearer 认证、Manifest 获取、Blob 范围请求等核心功能。
+
+package client
 
 import (
 	"context"
@@ -7,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"net/http"
 	"net/url"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"docker-relay-service/internal/config"
+	"docker-relay-service/internal/registry"
 )
 
 type Client struct {
@@ -36,7 +38,6 @@ func New() *Client {
 		ForceAttemptHTTP2:   true,
 	}
 
-	// 使用配置的超时时间，如果配置未初始化则使用默认值15秒
 	timeout := 15 * time.Second
 	if config.IsInitialized() {
 		timeout = time.Duration(config.GetDownloadTimeout()) * time.Second
@@ -50,7 +51,7 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 	return c.http.Do(req)
 }
 
-// PingV2 检查Docker Registry API的/v2/端点可用性，返回HTTP状态码
+// PingV2 检查Docker Registry API的/v2/端点可用性
 func (c *Client) PingV2(ctx context.Context, base string) (int, error) {
 	base = strings.TrimSpace(base)
 	url := strings.TrimRight(base, "/") + "/v2/"
@@ -66,8 +67,7 @@ func (c *Client) PingV2(ctx context.Context, base string) (int, error) {
 	return resp.StatusCode, nil
 }
 
-// HeadManifest 对/v2/<repo>/manifests/<reference>执行HEAD请求，处理Bearer认证
-// 返回响应和Docker-Content-Digest摘要值（如果可用）
+// HeadManifest 对/v2/<repo>/manifests/<reference>执行HEAD请求
 func (c *Client) HeadManifest(ctx context.Context, base, repo, reference string) (*http.Response, string, error) {
 	base = strings.TrimSpace(base)
 	url := strings.TrimRight(base, "/") + "/v2/" + strings.TrimLeft(repo, "/") + "/manifests/" + reference
@@ -86,7 +86,7 @@ func (c *Client) HeadManifest(ctx context.Context, base, repo, reference string)
 		return nil, "", err
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
-		token, terr := c.tokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
+		token, terr := c.TokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
 		if terr == nil && token != "" {
 			resp.Body.Close()
 			req2, _ := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
@@ -104,8 +104,7 @@ func (c *Client) HeadManifest(ctx context.Context, base, repo, reference string)
 	return resp, digest, nil
 }
 
-// GetManifest 对/v2/<repo>/manifests/<reference>执行GET请求，处理Bearer认证
-// 返回响应和内容类型
+// GetManifest 对/v2/<repo>/manifests/<reference>执行GET请求
 func (c *Client) GetManifest(ctx context.Context, base, repo, reference string) (*http.Response, string, error) {
 	base = strings.TrimSpace(base)
 	url := strings.TrimRight(base, "/") + "/v2/" + strings.TrimLeft(repo, "/") + "/manifests/" + reference
@@ -124,7 +123,7 @@ func (c *Client) GetManifest(ctx context.Context, base, repo, reference string) 
 		return nil, "", err
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
-		token, terr := c.tokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
+		token, terr := c.TokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
 		if terr == nil && token != "" {
 			resp.Body.Close()
 			req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -141,16 +140,15 @@ func (c *Client) GetManifest(ctx context.Context, base, repo, reference string) 
 }
 
 // ResolvePlatform 从清单列表/索引中选择匹配的描述符
-// 返回所选清单的摘要和媒体类型
 func (c *Client) ResolvePlatform(ctx context.Context, base, repo, reference, os, arch, variant string) (string, string, error) {
 	resp, ctype, err := c.GetManifest(ctx, base, repo, reference)
 	if err != nil {
 		return "", "", err
 	}
 	defer resp.Body.Close()
-	body, _ := ioutil.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if strings.Contains(ctype, "manifest.list") || strings.Contains(ctype, "image.index") {
-		idx, err := decodeIndex(body)
+		idx, err := registry.DecodeIndex(body)
 		if err != nil {
 			return "", "", err
 		}
@@ -171,7 +169,7 @@ func (c *Client) ResolvePlatform(ctx context.Context, base, repo, reference, os,
 	return dg, ctype, err
 }
 
-// HeadBlob 对/v2/<repo>/blobs/<digest>执行HEAD请求，处理Bearer认证
+// HeadBlob 对/v2/<repo>/blobs/<digest>执行HEAD请求
 func (c *Client) HeadBlob(ctx context.Context, base, repo, digest string) (*http.Response, error) {
 	base = strings.TrimSpace(base)
 	url := strings.TrimRight(base, "/") + "/v2/" + strings.TrimLeft(repo, "/") + "/blobs/" + digest
@@ -181,7 +179,7 @@ func (c *Client) HeadBlob(ctx context.Context, base, repo, digest string) (*http
 		return nil, err
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
-		token, terr := c.tokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
+		token, terr := c.TokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
 		if terr == nil && token != "" {
 			resp.Body.Close()
 			req2, _ := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
@@ -192,7 +190,7 @@ func (c *Client) HeadBlob(ctx context.Context, base, repo, digest string) (*http
 	return resp, nil
 }
 
-// GetBlob 对/v2/<repo>/blobs/<digest>执行GET请求，处理Bearer认证
+// GetBlob 对/v2/<repo>/blobs/<digest>执行GET请求
 func (c *Client) GetBlob(ctx context.Context, base, repo, digest string) (*http.Response, error) {
 	base = strings.TrimSpace(base)
 	url := strings.TrimRight(base, "/") + "/v2/" + strings.TrimLeft(repo, "/") + "/blobs/" + digest
@@ -202,7 +200,7 @@ func (c *Client) GetBlob(ctx context.Context, base, repo, digest string) (*http.
 		return nil, err
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
-		token, terr := c.tokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
+		token, terr := c.TokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
 		if terr == nil && token != "" {
 			resp.Body.Close()
 			req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -213,9 +211,8 @@ func (c *Client) GetBlob(ctx context.Context, base, repo, digest string) (*http.
 	return resp, nil
 }
 
-// EnsureToken 确保特定仓库和作用域的令牌已就绪并返回
+// EnsureToken 确保特定仓库和作用域的令牌已就绪
 func (c *Client) EnsureToken(ctx context.Context, base, repo, scope string) (string, error) {
-	// 1. 发起一个 Ping/Head 请求来获取 Www-Authenticate 头
 	url := strings.TrimRight(base, "/") + "/v2/"
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	resp, err := c.http.Do(req)
@@ -225,12 +222,12 @@ func (c *Client) EnsureToken(ctx context.Context, base, repo, scope string) (str
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		return c.tokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
+		return c.TokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
 	}
 	return "", nil
 }
 
-// GetBlobRange 优化版：在请求前尝试带上令牌，减少 401 往返
+// GetBlobRange 获取Blob的指定字节范围
 func (c *Client) GetBlobRange(ctx context.Context, base, repo, digest string, start, end int64) (*http.Response, error) {
 	base = strings.TrimSpace(base)
 	blobURL := strings.TrimRight(base, "/") + "/v2/" + strings.TrimLeft(repo, "/") + "/blobs/" + digest
@@ -242,14 +239,13 @@ func (c *Client) GetBlobRange(ctx context.Context, base, repo, digest string, st
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
 	}
 
-	// 第一次尝试
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		token, terr := c.tokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
+		token, terr := c.TokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
 		if terr == nil && token != "" {
 			resp.Body.Close()
 			req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, blobURL, nil)
@@ -271,14 +267,12 @@ type tokenEntry struct {
 	expiry time.Time
 }
 
-// tokenKey 生成token缓存的键值
 func (c *Client) tokenKey(realm, service, scope string) string {
 	return realm + "|" + service + "|" + scope
 }
 
-// tokenFromWwwAuthenticate 解析WWW-Authenticate头并获取Bearer token
-// 如果scope不存在，将设置为repository:<repo>:pull
-func (c *Client) tokenFromWwwAuthenticate(ctx context.Context, hdr string, repo string) (string, error) {
+// TokenFromWwwAuthenticate 解析WWW-Authenticate头并获取Bearer token
+func (c *Client) TokenFromWwwAuthenticate(ctx context.Context, hdr string, repo string) (string, error) {
 	if hdr == "" {
 		return "", errors.New("missing Www-Authenticate")
 	}
@@ -348,7 +342,6 @@ func (c *Client) tokenFromWwwAuthenticate(ctx context.Context, hdr string, repo 
 	return token, nil
 }
 
-// parseAuthParams 解析以逗号分隔的key="value"对
 func parseAuthParams(s string) map[string]string {
 	out := map[string]string{}
 	parts := strings.Split(s, ",")

@@ -1,4 +1,4 @@
-package admin
+package server
 
 import (
 	"encoding/json"
@@ -11,17 +11,17 @@ import (
 	"docker-relay-service/internal/registry"
 )
 
-// Handler 管理端处理器
-type Handler struct {
+// AdminHandler 管理端处理器
+type AdminHandler struct {
 	stats          *monitoring.StatsCollector
 	base           string
 	listenAddr     string
 	multiMirrorSvc *registry.MultiMirrorService
 }
 
-// NewHandler 创建新的管理端处理器
-func NewHandler(stats *monitoring.StatsCollector, base, listenAddr string, multiMirrorSvc *registry.MultiMirrorService) *Handler {
-	return &Handler{
+// NewAdminHandler 创建新的管理端处理器
+func NewAdminHandler(stats *monitoring.StatsCollector, base, listenAddr string, multiMirrorSvc *registry.MultiMirrorService) *AdminHandler {
+	return &AdminHandler{
 		stats:          stats,
 		base:           base,
 		listenAddr:     listenAddr,
@@ -29,8 +29,8 @@ func NewHandler(stats *monitoring.StatsCollector, base, listenAddr string, multi
 	}
 }
 
-// SetupRoutes 设置管理端路由
-func (h *Handler) SetupRoutes() *http.ServeMux {
+// SetupAdminRoutes 设置管理端路由
+func (h *AdminHandler) SetupAdminRoutes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", h.handleRoot)       // 根路径显示监控 UI
 	mux.HandleFunc("/stats", h.handleStats) // 统计 API
@@ -39,7 +39,7 @@ func (h *Handler) SetupRoutes() *http.ServeMux {
 }
 
 // handleRoot 处理根路径，渲染嵌入的监控页面
-func (h *Handler) handleRoot(w http.ResponseWriter, r *http.Request) {
+func (h *AdminHandler) handleRoot(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
 		return
@@ -54,7 +54,7 @@ func (h *Handler) handleRoot(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleStats 整合多镜源和基础服务的详细统计信息
-func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
+func (h *AdminHandler) handleStats(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
 	var response map[string]interface{}
@@ -76,7 +76,7 @@ func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleHealth 处理健康检查
-func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
+func (h *AdminHandler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprintf(w, `{"status":"ok","timestamp":"%s","base_mirror":"%s"}`,

@@ -115,32 +115,35 @@ docker pull proxy.example.com:8443/library/alpine:latest
 ```
 docker-relay-service/
 ├── cmd/
-│   └── server/              # 主程序入口（轻量入口）
+│   └── server/              # 程序启动入口（轻量化，负责基础初始化）
+│       ├── main.go          # 启动流程编排
+│       └── flag.go          # 命令行参数与环境预检
 ├── internal/
-│   ├── server/              # 服务层
-│   │   ├── service/         # /v2 路由与加速代理
-│   │   ├── auth/            # Token代理、缓存与认证
-│   │   └── admin/           # 管理端 /health /stats
-│   ├── registry/            # Docker Registry 客户端
-│   ├── downloader/          # Range分片下载器与性能监控
-│   ├── concurrent/          # 并发控制模块
-│   ├── resume/              # 断点续传管理
-│   ├── balancer/            # 动态负载均衡
-│   ├── monitoring/          # 监控指标、进度与统计输出
-│   ├── config/              # 配置管理
-│   └── utils/               # 通用工具与日志
-├── pkg/
-│   ├── types/               # 公共类型定义
-│   └── storage/             # 存储接口与BoltDB实现
-├── test/                    # 单元/集成/性能测试
-├── README.md
-├── mirrors.txt              # 镜像源文件
+│   ├── dispatcher.go        # 核心调度器（一级调度）：统筹全局加速模块与管理模块
+│   ├── registry/            # Docker 镜像加速模块（二级调度）
+│   │   ├── dispatcher.go    # Registry 模块调度：协调 API、Client 和 Service
+│   │   ├── types.go         # 跨包共享的数据结构定义（中立地带）
+│   │   ├── api/             # API 接入层：处理 Docker V2 协议与认证路由
+│   │   │   ├── handler.go   # Docker V2 API 处理器
+│   │   │   └── token_cache.go # 认证令牌缓存管理
+│   │   ├── client/          # 客户端层：封装与上游 Registry 的交互逻辑
+│   │   │   ├── client.go    # 上游交互 HTTP 客户端
+│   │   │   └── manifest_processor.go # 镜像清单解析与缓存检查
+│   │   └── service/         # 核心服务层：实现并发下载与流式合并引擎
+│   │       ├── multi_mirror_service.go # Service 包主入口，提供完整下载服务
+│   │       ├── layer_downloader.go # 分片并发下载逻辑与负载均衡
+│   │       ├── connection_pool.go # 镜源持久连接池管理
+│   │       └── stream_merger.go   # 流式数据合并逻辑
+│   ├── server/              # 基础设施层：负责通讯协议与全局路由
+│   │   ├── server.go        # 网络监听、HTTPS 自动重定向与协议嗅探
+│   │   └── admin_handler.go # 全局监控 UI 与管理 API 处理器
+│   ├── monitoring/          # 监控指标收集与统计
+│   ├── config/              # 全局配置管理
+│   └── utils/               # 通用工具集（文件校验、证书验证等）
+├── frontend/                # 前端管理界面资源 (Vue/React)
+├── mirrors.txt              # 镜像源文件列表
 ├── config.yaml              # 配置文件
-├── go.mod
-├── go.sum
-└── docs/
-    ├── 多镜像并发下载器开发方案.md
-    └── 容器镜像拉取API接口请求过程解析.md
+└── docs/                    # 技术方案与架构说明文档
 ```
 
 ## API接口流程

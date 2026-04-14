@@ -1,4 +1,6 @@
-package registry
+// manifest_processor.go 负责处理镜像 Manifest 的解析、多镜源获取以及本地缓存状态检查。
+
+package client
 
 import (
 	"context"
@@ -9,28 +11,9 @@ import (
 	"sync"
 	"time"
 
+	"docker-relay-service/internal/registry"
 	ulog "docker-relay-service/internal/utils"
 )
-
-// BlobInfo Blob信息结构体
-type BlobInfo struct {
-	Digest    string `json:"digest"`    // sha256:abc123...
-	Size      int64  `json:"size"`      // Blob大小
-	MediaType string `json:"mediaType"` // 媒体类型
-	CachePath string `json:"cachePath"` // 本地缓存路径
-	Exists    bool   `json:"exists"`    // 是否已缓存
-	Index     int    `json:"index"`     // Blob序号（从1开始）
-}
-
-// ImageManifestInfo 镜像Manifest信息结构体
-type ImageManifestInfo struct {
-	Repository string     `json:"repository"` // 仓库名
-	Tag        string     `json:"tag"`        // 标签
-	Digest     string     `json:"digest"`     // Manifest digest
-	Blobs      []BlobInfo `json:"blobs"`      // Blob列表
-	TotalSize  int64      `json:"totalSize"`  // 总大小
-	CachedSize int64      `json:"cachedSize"` // 已缓存大小
-}
 
 // ManifestProcessor Manifest处理器
 type ManifestProcessor struct {
@@ -53,10 +36,9 @@ func NewManifestProcessor(cacheDir string, mirrors []string) *ManifestProcessor 
 func (mp *ManifestProcessor) ProcessImageRequest(
 	ctx context.Context,
 	repo, tag string,
-) (*ImageManifestInfo, error) {
+) (*registry.ImageManifestInfo, error) {
 	ulog.Infof("开始处理镜像请求: repository=%s, tag=%s", repo, tag)
 
-	// 1. 尝试从多个镜源获取manifest
 	var manifestData []byte
 	var manifestDigest string
 	var err error
@@ -86,23 +68,21 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 		return nil, fmt.Errorf("无法从任何镜源获取manifest: %v", err)
 	}
 
-	// 2. 解析manifest
-	manifest, err := decodeManifest(manifestData)
+	manifest, err := registry.DecodeManifest(manifestData)
 	if err != nil {
 		return nil, fmt.Errorf("解析manifest失败: %v", err)
 	}
 
 	ulog.Infof("成功解析manifest: layers=%d", len(manifest.Layers))
 
-	// 3. 检查本地缓存并构建blob信息
-	blobs := make([]BlobInfo, len(manifest.Layers))
+	blobs := make([]registry.BlobInfo, len(manifest.Layers))
 	var totalSize, cachedSize int64
 
 	for i, layer := range manifest.Layers {
 		cachePath := filepath.Join(mp.cacheDir, layer.Digest)
 		exists := mp.checkCacheExists(cachePath, layer.Size)
 
-		blobs[i] = BlobInfo{
+		blobs[i] = registry.BlobInfo{
 			Digest:    layer.Digest,
 			Size:      layer.Size,
 			MediaType: layer.MediaType,
@@ -119,18 +99,7 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 		ulog.Debugf("Blob缓存检查: digest=%s, cached=%t", layer.Digest, exists)
 	}
 
-	// 输出详细的镜像信息
-	ulog.Debugf("镜像信息: repository=%s, tag=%s, platform=%s, size=%s, totalLayer=%d",
-		repo, tag, "linux/amd64", ulog.FormatBytes(totalSize), len(manifest.Layers))
-
-	// 输出Blob文件详细信息
-	ulog.Debug("Blob文件信息:")
-	for i, blob := range blobs {
-		// 完整digest与人类可读大小
-		ulog.Debugf("Blob %02d: digest=%s, size=%s", i+1, blob.Digest, ulog.FormatBytes(blob.Size))
-	}
-
-	result := &ImageManifestInfo{
+	result := &registry.ImageManifestInfo{
 		Repository: repo,
 		Tag:        tag,
 		Digest:     manifestDigest,
@@ -152,7 +121,6 @@ func (mp *ManifestProcessor) checkCacheExists(cachePath string, expectedSize int
 		return false
 	}
 
-	// 检查文件大小是否匹配
 	if info.Size() != expectedSize {
 		ulog.Warnf("缓存文件大小不匹配: path=%s, expected=%d, actual=%d",
 			cachePath, expectedSize, info.Size())
@@ -163,8 +131,8 @@ func (mp *ManifestProcessor) checkCacheExists(cachePath string, expectedSize int
 }
 
 // GetUncachedBlobs 获取未缓存的blob列表
-func (mp *ManifestProcessor) GetUncachedBlobs(manifestInfo *ImageManifestInfo) []BlobInfo {
-	var uncachedBlobs []BlobInfo
+func (mp *ManifestProcessor) GetUncachedBlobs(manifestInfo *registry.ImageManifestInfo) []registry.BlobInfo {
+	var uncachedBlobs []registry.BlobInfo
 
 	for _, blob := range manifestInfo.Blobs {
 		if !blob.Exists {
@@ -185,7 +153,6 @@ func (mp *ManifestProcessor) GetCacheStats() (map[string]interface{}, error) {
 	mp.mu.RLock()
 	defer mp.mu.RUnlock()
 
-	// 扫描缓存目录
 	entries, err := os.ReadDir(mp.cacheDir)
 	if err != nil {
 		return nil, fmt.Errorf("读取缓存目录失败: %v", err)

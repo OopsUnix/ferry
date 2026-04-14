@@ -1,0 +1,149 @@
+// handler.go 实现了 Docker V2 API 的 HTTP 处理器，负责处理认证路由和镜像代理/加速路由。
+
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"docker-relay-service/internal/config"
+	"docker-relay-service/internal/monitoring"
+	"docker-relay-service/internal/registry"
+	"docker-relay-service/internal/registry/client"
+	"docker-relay-service/internal/registry/service"
+	ulog "docker-relay-service/internal/utils"
+)
+
+// Handler 服务处理器
+type Handler struct {
+	client         *client.Client
+	BaseURL        string
+	stats          *monitoring.StatsCollector
+	accel          bool
+	accConc        int
+	accPart        int64
+	tokenCache     *TokenCache
+	multiMirrorSvc *service.MultiMirrorService
+	IsHTTPS        bool
+}
+
+func NewHandler(c *client.Client, base string, stats *monitoring.StatsCollector, accel bool, accConc int, accPart int64) *Handler {
+	h := &Handler{
+		client:     c,
+		BaseURL:    base,
+		stats:      stats,
+		accel:      accel,
+		accConc:    accConc,
+		accPart:    accPart,
+		tokenCache: NewTokenCache(),
+	}
+	h.initMultiMirrorService()
+	return h
+}
+
+func (h *Handler) initMultiMirrorService() {
+	cfg := config.GetGlobalConfig()
+	var mirrors []string
+	if h.BaseURL != "" { mirrors = append(mirrors, h.BaseURL) }
+	if config.GlobalMirrorPool != nil { mirrors = append(mirrors, config.GlobalMirrorPool.GetMirrors()...) }
+	
+	mCfg := &service.MultiMirrorConfig{
+		MirrorURLs:       mirrors,
+		MaxConnPerMirror: 4,
+		ChunkSize:        h.accPart,
+		CacheDir:         cfg.Download.Cache.Dir,
+		CacheEnabled:     true,
+		BufferSize:       1024 * 1024,
+	}
+	svc, err := service.NewMultiMirrorService(mCfg)
+	if err == nil { h.multiMirrorSvc = svc }
+}
+
+func (h *Handler) SetupRoutes() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/auth", h.handleAuth)
+	mux.HandleFunc("/", h.handleV2)
+	return mux
+}
+
+func (h *Handler) GetMultiMirrorService() *service.MultiMirrorService {
+	return h.multiMirrorSvc
+}
+
+func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
+	if strings.HasSuffix(r.URL.Path, "/auth") {
+		h.handleAuth(w, r)
+		return
+	}
+
+	if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/") {
+		p := strings.TrimPrefix(r.URL.Path, "/v2/")
+		idx := strings.Index(p, "/blobs/")
+		if idx > 0 {
+			repo := p[:idx]
+			digest := strings.TrimPrefix(p[idx+len("/blobs/"):], "/")
+			if h.accel && r.Header.Get("Range") == "" && h.multiMirrorSvc != nil {
+				req := registry.DownloadRequest{Repository: repo, Digest: digest}
+				err := h.multiMirrorSvc.DownloadBlobStreaming(r.Context(), req, w)
+				if err == nil { return }
+			}
+		}
+	}
+
+	// Proxy fallback
+	upstream := strings.TrimRight(h.BaseURL, "/") + r.URL.Path
+	if r.URL.RawQuery != "" { upstream += "?" + r.URL.RawQuery }
+	req, _ := http.NewRequestWithContext(r.Context(), r.Method, upstream, r.Body)
+	for k, vv := range r.Header {
+		if strings.EqualFold(k, "Host") { continue }
+		for _, v := range vv { req.Header.Add(k, v) }
+	}
+	resp, err := h.client.Do(req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	for k, vv := range resp.Header {
+		for _, v := range vv {
+			if strings.EqualFold(k, "Www-Authenticate") && resp.StatusCode == 401 {
+				w.Header().Add(k, h.modifyWwwAuthenticate(v, r.Host))
+			} else {
+				w.Header().Add(k, v)
+			}
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, resp.Body)
+}
+
+func (h *Handler) modifyWwwAuthenticate(authHeader, host string) string {
+	scheme := "http"
+	if h.IsHTTPS { scheme = "https" }
+	return fmt.Sprintf(`Bearer realm="%s://%s/v2/auth",service="registry.docker.io"`, scheme, host)
+}
+
+func (h *Handler) handleAuth(w http.ResponseWriter, r *http.Request) {
+	serviceName := r.URL.Query().Get("service")
+	scope := r.URL.Query().Get("scope")
+	cacheKey := serviceName + ":" + scope
+	if t, ok := h.tokenCache.Get(cacheKey); ok {
+		json.NewEncoder(w).Encode(map[string]interface{}{"token": t, "access_token": t, "expires_in": 3600})
+		return
+	}
+
+	token, _ := h.client.EnsureToken(r.Context(), h.BaseURL, "", scope)
+	if token != "" {
+		h.tokenCache.Set(cacheKey, token, scope, 3600)
+		json.NewEncoder(w).Encode(map[string]interface{}{"token": token, "access_token": token, "expires_in": 3600})
+		return
+	}
+	w.WriteHeader(http.StatusUnauthorized)
+}
