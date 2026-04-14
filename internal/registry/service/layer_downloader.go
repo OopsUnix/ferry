@@ -4,9 +4,12 @@ package service
 
 import (
 	"context"
+	ulog "docker-relay-service/internal/utils"
 	"fmt"
 	"io"
+	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -101,7 +104,9 @@ func (mb *MirrorBalancer) UpdateMirrorStats(mirrorURL string, duration time.Dura
 	mb.mu.Lock()
 	defer mb.mu.Unlock()
 	perf, exists := mb.performance[mirrorURL]
-	if !exists { return }
+	if !exists {
+		return
+	}
 	perf.TotalRequests++
 	perf.LastUsed = time.Now()
 	if success {
@@ -128,23 +133,35 @@ func (mb *MirrorBalancer) UpdateMirrorStats(mirrorURL string, duration time.Dura
 func (mb *MirrorBalancer) SelectBestMirror() string {
 	mb.mu.RLock()
 	defer mb.mu.RUnlock()
-	if len(mb.mirrors) == 0 { return "" }
+	if len(mb.mirrors) == 0 {
+		return ""
+	}
 	now := time.Now()
-	var weights []struct{ url string; weight float64 }
+	var weights []struct {
+		url    string
+		weight float64
+	}
 	for _, m := range mb.mirrors {
 		perf := mb.performance[m]
 		if perf.DisabledUntil.IsZero() || now.After(perf.DisabledUntil) {
-			weights = append(weights, struct{ url string; weight float64 }{m, perf.Weight})
+			weights = append(weights, struct {
+				url    string
+				weight float64
+			}{m, perf.Weight})
 		}
 	}
-	if len(weights) == 0 { return mb.mirrors[0] }
+	if len(weights) == 0 {
+		return mb.mirrors[0]
+	}
 	sort.Slice(weights, func(i, j int) bool { return weights[i].weight > weights[j].weight })
 	return weights[0].url
 }
 
 func NewBlobChunkDownloaderWithPool(mirrors []string, pool *MirrorConnectionPool) *BlobChunkDownloader {
 	chunkSize := int64(DefaultChunkSize)
-	if config.IsInitialized() { chunkSize = config.GetChunkSizeInBytes() }
+	if config.IsInitialized() {
+		chunkSize = config.GetChunkSizeInBytes()
+	}
 	return &BlobChunkDownloader{
 		mirrors:        mirrors,
 		connectionPool: pool,
@@ -154,18 +171,32 @@ func NewBlobChunkDownloaderWithPool(mirrors []string, pool *MirrorConnectionPool
 	}
 }
 
-func (bcd *BlobChunkDownloader) CalculateBlobChunks(blobSize int64) BlobChunkStrategy {
+func (bcd *BlobChunkDownloader) CalculateBlobChunks(digest string, blobSize int64) BlobChunkStrategy {
 	chunkSize := bcd.chunkSize
-	if blobSize < 8*1024*1024 { chunkSize = blobSize }
+	// 如果 Blob 过小，则不进行分片，直接作为一个整体
+	if blobSize < 8*1024*1024 {
+		chunkSize = blobSize
+	}
 	chunkCount := int((blobSize + chunkSize - 1) / chunkSize)
+
+	// 输出单行决策日志 (Stage 2: Decision)
+	mode := "CHUNKED"
+	if chunkCount <= 1 {
+		mode = "DIRECT "
+	}
+	ulog.Debugf("Layer: %s... 分片决策：BlobSize: %10s | Mode: %s | ChunkCount: %d | ChunkSize: %s",
+		digest[:12], ulog.FormatBytes(blobSize), mode, chunkCount, ulog.FormatBytes(chunkSize))
+
 	chunks := make([]BlobChunk, chunkCount)
 	for i := 0; i < chunkCount; i++ {
 		start := int64(i) * chunkSize
 		end := start + chunkSize - 1
-		if end >= blobSize { end = blobSize - 1 }
+		if end >= blobSize {
+			end = blobSize - 1
+		}
 		chunks[i] = BlobChunk{
-			ChunkID: i, Start: start, End: end, Size: end-start+1,
-			MirrorURL: bcd.mirrors[i % len(bcd.mirrors)],
+			ChunkID: i, Start: start, End: end, Size: end - start + 1,
+			MirrorURL:   bcd.mirrors[i%len(bcd.mirrors)],
 			RangeHeader: fmt.Sprintf("bytes=%d-%d", start, end),
 		}
 	}
@@ -188,9 +219,27 @@ func (bcd *BlobChunkDownloader) DownloadBlobChunks(ctx context.Context, repo str
 		}(i + 1)
 	}
 	go func() {
-		for _, c := range chunks {
-			taskCh <- ChunkDownloadTask{BlobDigest: blobInfo.Digest, BlobIndex: blobInfo.Index, ChunkID: c.ChunkID, Start: c.Start, End: c.End, MirrorURL: c.MirrorURL, Repository: repo, RangeHeader: c.RangeHeader}
+		var b strings.Builder
+		b.WriteString(fmt.Sprintf("Layer (%s...) 任务指派：\n", blobInfo.Digest[:12]))
+		b.WriteString(fmt.Sprintf("Layer: %s (%d Chunks)", blobInfo.Digest, len(chunks)))
+		for i, c := range chunks {
+			prefix := "├──"
+			if i == len(chunks)-1 {
+				prefix = "└──"
+			}
+			b.WriteString(fmt.Sprintf("\n%s [%02d] %-25s -> %s", prefix, c.ChunkID, c.RangeHeader, c.MirrorURL))
+			taskCh <- ChunkDownloadTask{
+				BlobDigest:  blobInfo.Digest,
+				BlobIndex:   blobInfo.Index,
+				ChunkID:     c.ChunkID,
+				Start:       c.Start,
+				End:         c.End,
+				MirrorURL:   c.MirrorURL,
+				Repository:  repo,
+				RangeHeader: c.RangeHeader,
+			}
 		}
+		ulog.Debug(b.String())
 		close(taskCh)
 	}()
 	go func() { wg.Wait(); close(resultCh) }()
@@ -198,9 +247,13 @@ func (bcd *BlobChunkDownloader) DownloadBlobChunks(ctx context.Context, repo str
 	var errCount int
 	for r := range resultCh {
 		results[r.ChunkID] = r
-		if r.Error != nil { errCount++ }
+		if r.Error != nil {
+			errCount++
+		}
 	}
-	if errCount > 0 { return results, fmt.Errorf("%d chunks failed", errCount) }
+	if errCount > 0 {
+		return results, fmt.Errorf("%d chunks failed", errCount)
+	}
 	return results, nil
 }
 
@@ -225,19 +278,62 @@ func (bcd *BlobChunkDownloader) downloadChunkWithRetry(ctx context.Context, task
 func (bcd *BlobChunkDownloader) downloadChunk(ctx context.Context, task ChunkDownloadTask) ChunkResult {
 	start := time.Now()
 	c, err := bcd.connectionPool.GetClient(task.MirrorURL)
-	if err != nil { return ChunkResult{ChunkID: task.ChunkID, Error: err, Duration: time.Since(start), MirrorURL: task.MirrorURL} }
+	if err != nil {
+		return ChunkResult{ChunkID: task.ChunkID, Error: err, Duration: time.Since(start), MirrorURL: task.MirrorURL}
+	}
 	defer bcd.connectionPool.ReturnClient(task.MirrorURL, c)
+
 	resp, err := c.GetBlobRange(ctx, task.MirrorURL, task.Repository, task.BlobDigest, task.Start, task.End)
-	if err != nil { return ChunkResult{ChunkID: task.ChunkID, Error: err, Duration: time.Since(start), MirrorURL: task.MirrorURL} }
+	if err != nil {
+		return ChunkResult{ChunkID: task.ChunkID, Error: err, Duration: time.Since(start), MirrorURL: task.MirrorURL}
+	}
 	defer resp.Body.Close()
+
+	// 校验 1: 必须返回 206 Partial Content
+	if resp.StatusCode != http.StatusPartialContent {
+		return ChunkResult{
+			ChunkID:   task.ChunkID,
+			Error:     fmt.Errorf("无效的状态码: %d (期待 206)", resp.StatusCode),
+			Duration:  time.Since(start),
+			MirrorURL: task.MirrorURL,
+		}
+	}
+
 	data, err := io.ReadAll(resp.Body)
-	if err != nil { return ChunkResult{ChunkID: task.ChunkID, Error: err, Duration: time.Since(start), MirrorURL: task.MirrorURL} }
+	if err != nil {
+		return ChunkResult{ChunkID: task.ChunkID, Error: err, Duration: time.Since(start), MirrorURL: task.MirrorURL}
+	}
+
+	// 校验 2: 校验下载长度是否符合预期
+	expectedLen := task.End - task.Start + 1
+	if int64(len(data)) != expectedLen {
+		return ChunkResult{
+			ChunkID:   task.ChunkID,
+			Error:     fmt.Errorf("分片长度不匹配: 得到 %d, 期待 %d", len(data), expectedLen),
+			Duration:  time.Since(start),
+			MirrorURL: task.MirrorURL,
+		}
+	}
+
 	return ChunkResult{ChunkID: task.ChunkID, Data: data, Duration: time.Since(start), MirrorURL: task.MirrorURL, Size: int64(len(data))}
 }
 
 func (bcd *BlobChunkDownloader) DownloadBlobChunksStreaming(ctx context.Context, repo string, blobInfo model.BlobInfo, chunks []BlobChunk, chunkCh chan<- ChunkResult) error {
 	taskCh := make(chan ChunkDownloadTask, len(chunks))
 	var wg sync.WaitGroup
+
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("Layer (%s...) 任务指派：\n", blobInfo.Digest[:12]))
+	b.WriteString(fmt.Sprintf("Layer: %s (%d Chunks)", blobInfo.Digest, len(chunks)))
+	for i, c := range chunks {
+		prefix := "├──"
+		if i == len(chunks)-1 {
+			prefix = "└──"
+		}
+		b.WriteString(fmt.Sprintf("\n%s [%02d] %-25s -> %s", prefix, c.ChunkID, c.RangeHeader, c.MirrorURL))
+	}
+	ulog.Debug(b.String())
+
 	for i := 0; i < bcd.maxConcurrency; i++ {
 		wg.Add(1)
 		go func() {
@@ -255,13 +351,22 @@ func (bcd *BlobChunkDownloader) DownloadBlobChunksStreaming(ctx context.Context,
 	return nil
 }
 
-func (bcd *BlobChunkDownloader) UpdateMirrorStats(m string, d time.Duration, s bool) { bcd.balancer.UpdateMirrorStats(m, d, s) }
+func (bcd *BlobChunkDownloader) UpdateMirrorStats(m string, d time.Duration, s bool) {
+	bcd.balancer.UpdateMirrorStats(m, d, s)
+}
 func (bcd *BlobChunkDownloader) GetBalancerStats() map[string]*MirrorPerformance {
 	bcd.balancer.mu.RLock()
 	defer bcd.balancer.mu.RUnlock()
 	res := make(map[string]*MirrorPerformance)
-	for k, v := range bcd.balancer.performance { res[k] = v }
+	for k, v := range bcd.balancer.performance {
+		res[k] = v
+	}
 	return res
 }
 func (bcd *BlobChunkDownloader) Close() error { return bcd.connectionPool.Close() }
-func min(a, b int) int { if a < b { return a }; return b }
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}

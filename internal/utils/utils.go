@@ -68,12 +68,18 @@ func ParseFromHeader(header, pattern string) string {
 
 // FormatBytes 格式化字节数为人类可读格式（公共工具函数）
 func FormatBytes(bytes int64) string {
+	v, u := FormatBytesParts(bytes)
+	return fmt.Sprintf("%s %s", v, u)
+}
+
+// FormatBytesParts 将字节数分解为数值字符串和单位字符串，用于对齐输出
+func FormatBytesParts(bytes int64) (string, string) {
 	if bytes <= 0 {
-		return "0 B"
+		return "0", "B"
 	}
 	const unit = 1024
 	if bytes < unit {
-		return fmt.Sprintf("%d B", bytes)
+		return fmt.Sprintf("%d", bytes), "B"
 	}
 	units := []string{"B", "KB", "MB", "GB", "TB"}
 	fBytes := float64(bytes)
@@ -82,10 +88,17 @@ func FormatBytes(bytes int64) string {
 		fBytes /= unit
 		exp++
 	}
+
+	// 保持一位小数，如果小数为0则不显示（可选，这里统一用 %.1f 以保证数值位宽接近）
+	valStr := ""
 	if fBytes < 10 {
-		return fmt.Sprintf("%.2f %s", fBytes, units[exp])
+		valStr = fmt.Sprintf("%.2f", fBytes)
+	} else if fBytes < 100 {
+		valStr = fmt.Sprintf("%.1f", fBytes)
+	} else {
+		valStr = fmt.Sprintf("%.0f", fBytes)
 	}
-	return fmt.Sprintf("%.1f %s", fBytes, units[exp])
+	return valStr, units[exp]
 }
 
 // EstimateDownloadTime 估算下载所需时间（返回人类可读字符串）

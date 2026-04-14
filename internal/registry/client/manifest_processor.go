@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,48 +33,76 @@ func NewManifestProcessor(cacheDir string, mirrors []string) *ManifestProcessor 
 	}
 }
 
-// ProcessImageRequest 处理镜像请求，解析manifest并检查缓存
+// ProcessImageRequest 处理镜像请求，解析清单（支持多架构自动下钻）
 func (mp *ManifestProcessor) ProcessImageRequest(
 	ctx context.Context,
 	repo, tag string,
 ) (*model.ImageManifestInfo, error) {
-	ulog.Infof("开始处理镜像请求: repository=%s, tag=%s", repo, tag)
-
-	var manifestData []byte
-	var manifestDigest string
+	var body []byte
+	var contentType string
 	var err error
 
 	for _, mirror := range mp.mirrors {
-		ulog.Debugf("尝试从镜源获取manifest: mirror=%s", mirror)
-
-		resp, digest, getErr := mp.client.GetManifest(ctx, mirror, repo, tag)
+		resp, ctype, getErr := mp.client.GetManifest(ctx, mirror, repo, tag)
 		if getErr != nil {
-			ulog.Warnf("从镜源获取manifest失败: mirror=%s, error=%v", mirror, getErr)
 			continue
 		}
-		defer resp.Body.Close()
-
-		manifestData, err = io.ReadAll(resp.Body)
+		body, err = io.ReadAll(resp.Body)
+		resp.Body.Close()
 		if err != nil {
-			ulog.Warnf("读取manifest数据失败: mirror=%s, error=%v", mirror, err)
 			continue
 		}
-
-		manifestDigest = digest
-		ulog.Infof("成功从镜源获取manifest: mirror=%s, digest=%s", mirror, digest)
+		contentType = ctype
 		break
 	}
 
-	if manifestData == nil {
-		return nil, fmt.Errorf("无法从任何镜源获取manifest: %v", err)
+	if body == nil {
+		return nil, fmt.Errorf("无法获取清单: %v", err)
 	}
 
-	manifest, err := model.DecodeManifest(manifestData)
+	// 处理索引 (Index)
+	if strings.Contains(contentType, "index") || strings.Contains(contentType, "list") {
+		return mp.handleManifestIndex(body, repo, tag)
+	}
+
+	// 处理单清单 (Manifest)
+	return mp.handleSingleManifest(body, repo, tag)
+	}
+// handleManifestIndex 处理多架构索引展示
+func (mp *ManifestProcessor) handleManifestIndex(body []byte, repo, tag string) (*model.ImageManifestInfo, error) {
+	index, err := model.DecodeIndex(body)
 	if err != nil {
-		return nil, fmt.Errorf("解析manifest失败: %v", err)
+		return nil, err
 	}
 
-	ulog.Infof("成功解析manifest: layers=%d", len(manifest.Layers))
+	var b strings.Builder
+	b.WriteString("镜像索引：\n")
+	b.WriteString(fmt.Sprintf("📦 %s:%s (%d Index)\n", repo, tag, len(index.Manifests)))
+
+	for i, d := range index.Manifests {
+		prefix := "├──"
+		if i == len(index.Manifests)-1 {
+			prefix = "└──"
+		}
+		osStr, arch := "unknown", "unknown"
+		if d.Platform != nil {
+			osStr = d.Platform.OS
+			arch = d.Platform.Architecture
+		}
+		// 格式：[ID] OS(10位) ARCH(10位) DIGEST
+		b.WriteString(fmt.Sprintf("%s [%02d] %-10s %-10s %s\n", prefix, i+1, osStr, arch, d.Digest))
+	}
+
+	ulog.Debug(b.String())
+	return &model.ImageManifestInfo{Repository: repo, Tag: tag}, nil
+}
+
+// handleSingleManifest 处理单架构层清单展示
+func (mp *ManifestProcessor) handleSingleManifest(body []byte, repo, tag string) (*model.ImageManifestInfo, error) {
+	manifest, err := model.DecodeManifest(body)
+	if err != nil {
+		return nil, err
+	}
 
 	blobs := make([]model.BlobInfo, len(manifest.Layers))
 	var totalSize, cachedSize int64
@@ -81,37 +110,52 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 	for i, layer := range manifest.Layers {
 		cachePath := filepath.Join(mp.cacheDir, layer.Digest)
 		exists := mp.checkCacheExists(cachePath, layer.Size)
-
-		blobs[i] = model.BlobInfo{
-			Digest:    layer.Digest,
-			Size:      layer.Size,
-			MediaType: layer.MediaType,
-			CachePath: cachePath,
-			Exists:    exists,
-			Index:     i + 1,
-		}
-
-		totalSize += layer.Size
 		if exists {
+
 			cachedSize += layer.Size
 		}
-
-		ulog.Debugf("Blob缓存检查: digest=%s, cached=%t", layer.Digest, exists)
+		totalSize += layer.Size
+		blobs[i] = model.BlobInfo{
+			Digest: layer.Digest, Size: layer.Size, MediaType: layer.MediaType,
+			CachePath: cachePath, Exists: exists, Index: i + 1,
+		}
 	}
 
-	result := &model.ImageManifestInfo{
-		Repository: repo,
-		Tag:        tag,
-		Digest:     manifestDigest,
-		Blobs:      blobs,
-		TotalSize:  totalSize,
-		CachedSize: cachedSize,
+	hitRate := 0.0
+	if totalSize > 0 {
+		hitRate = float64(cachedSize) / float64(totalSize) * 100
 	}
 
-	ulog.Infof("Manifest处理完成: totalBlobs=%d, totalSize=%d, cachedSize=%d, cacheHitRate=%.2f%%",
-		len(blobs), totalSize, cachedSize, float64(cachedSize)/float64(totalSize)*100)
+	var b strings.Builder
+	b.WriteString("镜像层清单：\n")
+	b.WriteString(fmt.Sprintf("📂 %s:%s (%d layers, %s, %.1f%% cache hit)\n",
+		repo, tag, len(manifest.Layers), ulog.FormatBytes(totalSize), hitRate))
 
-	return result, nil
+	for i, blob := range blobs {
+		prefix := "├──"
+		if i == len(blobs)-1 {
+			prefix = "└──"
+		}
+		status := "MISS"
+		if blob.Exists {
+			status = "HIT"
+		}
+
+		// 分离数值和单位
+		valStr, unitStr := ulog.FormatBytesParts(blob.Size)
+
+		// 格式控制：
+		// %-5s  -> STAT 左对齐，预留 5 位
+		// %7s   -> 数值右对齐，预留 7 位
+		// %-3s  -> 单位左对齐，预留 3 位（确保单位列起始一致）
+		b.WriteString(fmt.Sprintf("%s [%02d] %-5s %7s %-3s %s\n", 
+			prefix, blob.Index, status, valStr, unitStr, blob.Digest))
+	}
+	ulog.Debug(b.String())
+	return &model.ImageManifestInfo{
+		Repository: repo, Tag: tag, Blobs: blobs,
+		TotalSize: totalSize, CachedSize: cachedSize,
+	}, nil
 }
 
 // checkCacheExists 检查缓存文件是否存在且大小正确
@@ -120,26 +164,17 @@ func (mp *ManifestProcessor) checkCacheExists(cachePath string, expectedSize int
 	if err != nil {
 		return false
 	}
-
-	if info.Size() != expectedSize {
-		ulog.Warnf("缓存文件大小不匹配: path=%s, expected=%d, actual=%d",
-			cachePath, expectedSize, info.Size())
-		return false
-	}
-
-	return true
+	return info.Size() == expectedSize
 }
 
 // GetUncachedBlobs 获取未缓存的blob列表
 func (mp *ManifestProcessor) GetUncachedBlobs(manifestInfo *model.ImageManifestInfo) []model.BlobInfo {
 	var uncachedBlobs []model.BlobInfo
-
 	for _, blob := range manifestInfo.Blobs {
 		if !blob.Exists {
 			uncachedBlobs = append(uncachedBlobs, blob)
 		}
 	}
-
 	return uncachedBlobs
 }
 

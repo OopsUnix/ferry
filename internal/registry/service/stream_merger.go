@@ -99,22 +99,41 @@ func (sm *StreamMerger) MergeAndStreamToWriter(ctx context.Context, layerDigest 
 	multiWriter := io.MultiWriter(writer, cacheFile)
 	chunkBuffer := make(map[int][]byte)
 	nextChunkID := 0
-	var writtenBytes int64
+	var totalWritten int64
+
 	for result := range chunkCh {
-		if result.Error != nil { return result.Error }
+		if result.Error != nil {
+			return result.Error
+		}
 		chunkBuffer[result.ChunkID] = result.Data
+
+		// 按序写入
 		for {
 			data, exists := chunkBuffer[nextChunkID]
-			if !exists { break }
+			if !exists {
+				break
+			}
 			n, err := multiWriter.Write(data)
-			if err != nil { return err }
-			writtenBytes += int64(n)
-			if flusher, ok := writer.(http.Flusher); ok { flusher.Flush() }
+			if err != nil {
+				return err
+			}
+			totalWritten += int64(n)
+			if flusher, ok := writer.(http.Flusher); ok {
+				flusher.Flush()
+			}
 			delete(chunkBuffer, nextChunkID)
 			nextChunkID++
 		}
 	}
-	if nextChunkID != totalChunks { return fmt.Errorf("合并不完整") }
+
+	if nextChunkID != totalChunks {
+		return fmt.Errorf("合并不完整: 得到 %d 分片, 期待 %d 分片", nextChunkID, totalChunks)
+	}
+
+	if totalWritten != totalSize {
+		return fmt.Errorf("总长度不匹配: 写入 %d 字节, 期待 %d 字节", totalWritten, totalSize)
+	}
+
 	return nil
 }
 

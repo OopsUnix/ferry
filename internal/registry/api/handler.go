@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -47,9 +48,13 @@ func NewHandler(c *client.Client, base string, stats *monitoring.StatsCollector,
 func (h *Handler) initMultiMirrorService() {
 	cfg := config.GetGlobalConfig()
 	var mirrors []string
-	if h.BaseURL != "" { mirrors = append(mirrors, h.BaseURL) }
-	if config.GlobalMirrorPool != nil { mirrors = append(mirrors, config.GlobalMirrorPool.GetMirrors()...) }
-	
+	if h.BaseURL != "" {
+		mirrors = append(mirrors, h.BaseURL)
+	}
+	if config.GlobalMirrorPool != nil {
+		mirrors = append(mirrors, config.GlobalMirrorPool.GetMirrors()...)
+	}
+
 	mCfg := &service.MultiMirrorConfig{
 		MirrorURLs:       mirrors,
 		MaxConnPerMirror: 4,
@@ -59,7 +64,9 @@ func (h *Handler) initMultiMirrorService() {
 		BufferSize:       1024 * 1024,
 	}
 	svc, err := service.NewMultiMirrorService(mCfg)
-	if err == nil { h.multiMirrorSvc = svc }
+	if err == nil {
+		h.multiMirrorSvc = svc
+	}
 }
 
 func (h *Handler) SetupRoutes() *http.ServeMux {
@@ -79,6 +86,21 @@ func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 捕获清单请求（HEAD 或 GET）并触发分析
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.Contains(r.URL.Path, "/manifests/") {
+		pathParts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v2/"), "/manifests/")
+		if len(pathParts) >= 2 {
+			repo := pathParts[0]
+			tag := pathParts[1]
+			if h.multiMirrorSvc != nil {
+				// 异步分析，允许 HEAD 请求快速返回并由中间件记录日志
+				go func(r, t string) {
+					h.multiMirrorSvc.AnalyzeImageInventory(context.Background(), r, t)
+				}(repo, tag)
+			}
+		}
+	}
+
 	if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/") {
 		p := strings.TrimPrefix(r.URL.Path, "/v2/")
 		idx := strings.Index(p, "/blobs/")
@@ -88,18 +110,26 @@ func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
 			if h.accel && r.Header.Get("Range") == "" && h.multiMirrorSvc != nil {
 				req := model.DownloadRequest{Repository: repo, Digest: digest}
 				err := h.multiMirrorSvc.DownloadBlobStreaming(r.Context(), req, w)
-				if err == nil { return }
+				if err == nil {
+					return
+				}
 			}
 		}
 	}
 
 	// Proxy fallback
 	upstream := strings.TrimRight(h.BaseURL, "/") + r.URL.Path
-	if r.URL.RawQuery != "" { upstream += "?" + r.URL.RawQuery }
+	if r.URL.RawQuery != "" {
+		upstream += "?" + r.URL.RawQuery
+	}
 	req, _ := http.NewRequestWithContext(r.Context(), r.Method, upstream, r.Body)
 	for k, vv := range r.Header {
-		if strings.EqualFold(k, "Host") { continue }
-		for _, v := range vv { req.Header.Add(k, v) }
+		if strings.EqualFold(k, "Host") {
+			continue
+		}
+		for _, v := range vv {
+			req.Header.Add(k, v)
+		}
 	}
 	resp, err := h.client.Do(req)
 	if err != nil {
@@ -123,15 +153,17 @@ func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) modifyWwwAuthenticate(authHeader, host string) string {
 	if strings.Contains(authHeader, "Bearer") {
 		scheme := "http"
-		if h.IsHTTPS { scheme = "https" }
-		
+		if h.IsHTTPS {
+			scheme = "https"
+		}
+
 		// 提取上游的 service 名称（如果有），否则默认使用 registry.docker.io
 		serviceName := "registry.docker.io"
 		re := `service="([^"]+)"`
 		if matches := ulog.ParseFromHeader(authHeader, re); matches != "" {
 			serviceName = matches
 		}
-		
+
 		return fmt.Sprintf(`Bearer realm="%s://%s/v2/auth",service="%s"`, scheme, host, serviceName)
 	}
 	return authHeader
@@ -140,7 +172,7 @@ func (h *Handler) modifyWwwAuthenticate(authHeader, host string) string {
 func (h *Handler) handleAuth(w http.ResponseWriter, r *http.Request) {
 	serviceName := r.URL.Query().Get("service")
 	scope := r.URL.Query().Get("scope")
-	
+
 	if serviceName == "" || scope == "" {
 		http.Error(w, "missing params", http.StatusBadRequest)
 		return

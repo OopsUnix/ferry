@@ -13,6 +13,7 @@ import (
 
 	"docker-relay-service/internal/registry/model"
 	"docker-relay-service/internal/registry/client"
+	ulog "docker-relay-service/internal/utils"
 )
 
 // MultiMirrorService 多镜源下载服务
@@ -71,36 +72,78 @@ func NewMultiMirrorService(config *MultiMirrorConfig) (*MultiMirrorService, erro
 	}, nil
 }
 
+// AnalyzeImageInventory 仅用于触发第一阶段的清单发现日志输出
+func (mms *MultiMirrorService) AnalyzeImageInventory(ctx context.Context, repository, tag string) {
+	if mms.manifestProcessor != nil {
+		mms.manifestProcessor.ProcessImageRequest(ctx, repository, tag)
+	}
+}
+
 func (mms *MultiMirrorService) DownloadBlobStreaming(ctx context.Context, req model.DownloadRequest, writer io.Writer) error {
-	digestShort := req.Digest
-	if len(digestShort) > 12 { digestShort = digestShort[:12] }
 	cachePath := filepath.Join(mms.cacheDir, req.Digest)
+	
+	// 1. 检查是否存在已完成的缓存
 	if _, err := os.Stat(cachePath); err == nil {
 		f, err := os.Open(cachePath)
 		if err == nil {
 			defer f.Close()
+			ulog.Infof("命中本地缓存，直接流式输出: %s", req.Digest[:12])
 			_, err = io.Copy(writer, f)
 			return err
 		}
 	}
+
+	// 2. 获取 Blob 大小以进行分片决策
 	blobSize, err := mms.getBlobSize(ctx, req.Repository, req.Digest)
-	if err != nil { return err }
-	blobInfo := model.BlobInfo{Digest: req.Digest, Size: blobSize}
-	chunkStrategy := mms.blobDownloader.CalculateBlobChunks(blobSize)
+	if err != nil {
+		return err
+	}
+
+	// 3. 准备临时文件
 	tempCachePath := cachePath + ".tmp"
-	cacheFile, err := os.Create(tempCachePath)
-	if err != nil { return err }
+	cacheFile, err := os.OpenFile(tempCachePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return fmt.Errorf("创建临时缓存文件失败: %w", err)
+	}
+
+	// 确保文件被关闭，且在失败时被清理
+	var downloadSuccess bool
 	defer func() {
 		cacheFile.Close()
-		if err == nil { os.Rename(tempCachePath, cachePath) } else { os.Remove(tempCachePath) }
+		if !downloadSuccess {
+			os.Remove(tempCachePath)
+		}
 	}()
+
+	// 4. 初始化分片决策
+	blobInfo := model.BlobInfo{Digest: req.Digest, Size: blobSize}
+	chunkStrategy := mms.blobDownloader.CalculateBlobChunks(req.Digest, blobSize)
+	
 	chunkCh := make(chan ChunkResult, len(chunkStrategy.Chunks))
 	go func() {
 		defer close(chunkCh)
 		mms.blobDownloader.DownloadBlobChunksStreaming(ctx, req.Repository, blobInfo, chunkStrategy.Chunks, chunkCh)
 	}()
+
+	// 5. 合并并同时写入客户端和缓存文件
 	err = mms.streamMerger.MergeAndStreamToWriter(ctx, req.Digest, blobSize, len(chunkStrategy.Chunks), chunkCh, writer, cacheFile)
-	return err
+	if err != nil {
+		return fmt.Errorf("合并下载并缓存失败: %w", err)
+	}
+
+	// 6. 持久化成功处理
+	if err := cacheFile.Sync(); err != nil {
+		return fmt.Errorf("磁盘同步失败: %w", err)
+	}
+	cacheFile.Close()
+
+	if err := os.Rename(tempCachePath, cachePath); err != nil {
+		return fmt.Errorf("重命名缓存文件失败: %w", err)
+	}
+
+	downloadSuccess = true
+	ulog.Infof("Blob 缓存持久化成功: %s (%s)", req.Digest[:12], ulog.FormatBytes(blobSize))
+	return nil
 }
 
 func (mms *MultiMirrorService) getBlobSize(ctx context.Context, repository, digest string) (int64, error) {

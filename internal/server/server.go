@@ -138,6 +138,7 @@ func LogRequests(next http.Handler) http.Handler {
 
 		start := time.Now()
 		next.ServeHTTP(w, r)
+		latency := time.Since(start)
 
 		// 提取来源 IP (去掉端口)
 		ip, _, _ := net.SplitHostPort(r.RemoteAddr)
@@ -145,6 +146,7 @@ func LogRequests(next http.Handler) http.Handler {
 			ip = r.RemoteAddr
 		}
 
-		ulog.Infof("[%s] %s %s %v", ip, r.Method, path, time.Since(start))
+		// 格式: [IP] METHOD PATH LATENCY
+		ulog.Infof("[%s] %s %s %v", ip, r.Method, path, latency)
 	})
 }
