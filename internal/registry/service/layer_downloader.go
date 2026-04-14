@@ -304,17 +304,28 @@ func (bcd *BlobChunkDownloader) downloadChunk(ctx context.Context, task ChunkDow
 		}
 	}
 
+	// 校验 2: 验证响应头中的 Content-Length（如果存在）
+	contentLength := resp.ContentLength
+	expectedLen := task.End - task.Start + 1
+	if contentLength > 0 && contentLength != expectedLen {
+		return ChunkResult{
+			ChunkID:   task.ChunkID,
+			Error:     fmt.Errorf("Content-Length 不匹配: 得到 %d, 期待 %d", contentLength, expectedLen),
+			Duration:  time.Since(start),
+			MirrorURL: task.MirrorURL,
+		}
+	}
+
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return ChunkResult{ChunkID: task.ChunkID, Error: err, Duration: time.Since(start), MirrorURL: task.MirrorURL}
 	}
 
-	// 校验 2: 校验下载长度是否符合预期
-	expectedLen := task.End - task.Start + 1
+	// 校验 3: 校验读取到的实际长度
 	if int64(len(data)) != expectedLen {
 		return ChunkResult{
 			ChunkID:   task.ChunkID,
-			Error:     fmt.Errorf("分片长度不匹配: 得到 %d, 期待 %d", len(data), expectedLen),
+			Error:     fmt.Errorf("分片读取长度不匹配: 得到 %d, 期待 %d", len(data), expectedLen),
 			Duration:  time.Since(start),
 			MirrorURL: task.MirrorURL,
 		}
