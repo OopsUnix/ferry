@@ -108,7 +108,7 @@ func (mp *ManifestProcessor) handleSingleManifest(body []byte, repo, tag string)
 	var totalSize, cachedSize int64
 
 	for i, layer := range manifest.Layers {
-		cachePath := filepath.Join(mp.cacheDir, layer.Digest)
+		cachePath := ulog.GetSafeCachePath(mp.cacheDir, layer.Digest)
 		exists := mp.checkCacheExists(cachePath, layer.Size)
 		if exists {
 
@@ -188,22 +188,22 @@ func (mp *ManifestProcessor) GetCacheStats() (map[string]interface{}, error) {
 	mp.mu.RLock()
 	defer mp.mu.RUnlock()
 
-	entries, err := os.ReadDir(mp.cacheDir)
-	if err != nil {
-		return nil, fmt.Errorf("读取缓存目录失败: %v", err)
-	}
-
 	var totalFiles int
 	var totalSize int64
 
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			info, err := entry.Info()
-			if err == nil {
-				totalFiles++
-				totalSize += info.Size()
-			}
+	err := filepath.Walk(mp.cacheDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return nil // 忽略单个错误
 		}
+		if !info.IsDir() {
+			totalFiles++
+			totalSize += info.Size()
+		}
+		return nil
+	})
+
+	if err != nil {
+		return nil, fmt.Errorf("遍历缓存目录失败: %v", err)
 	}
 
 	stats := map[string]interface{}{

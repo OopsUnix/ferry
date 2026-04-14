@@ -80,7 +80,7 @@ func (mms *MultiMirrorService) AnalyzeImageInventory(ctx context.Context, reposi
 }
 
 func (mms *MultiMirrorService) DownloadBlobStreaming(ctx context.Context, req model.DownloadRequest, writer io.Writer) error {
-	cachePath := filepath.Join(mms.cacheDir, req.Digest)
+	cachePath := ulog.GetSafeCachePath(mms.cacheDir, req.Digest)
 	
 	// 1. 检查是否存在已完成的缓存
 	if _, err := os.Stat(cachePath); err == nil {
@@ -100,6 +100,11 @@ func (mms *MultiMirrorService) DownloadBlobStreaming(ctx context.Context, req mo
 	}
 
 	// 3. 准备临时文件
+	// 确保父目录存在（例如 sha256 子目录）
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0755); err != nil {
+		return fmt.Errorf("创建缓存子目录失败: %w", err)
+	}
+	
 	tempCachePath := cachePath + ".tmp"
 	cacheFile, err := os.OpenFile(tempCachePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {

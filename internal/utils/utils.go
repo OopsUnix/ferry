@@ -8,8 +8,18 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
+	"strings"
 )
+
+// GetSafeCachePath 将 Digest 安全地转换为缓存路径，支持跨平台（如 Windows 下禁用冒号）
+func GetSafeCachePath(cacheDir, digest string) string {
+	// 将 sha256:abc... 转换为 sha256/abc... 适配多级目录
+	// 在 Windows 下 filepath.Separator 是 \，在 Linux 下是 /
+	safeDigest := strings.Replace(digest, ":", string(os.PathSeparator), 1)
+	return filepath.Join(cacheDir, safeDigest)
+}
 
 // VerifyFileSHA256 验证文件的SHA256摘要
 func VerifyFileSHA256(path string, expected string) error {
