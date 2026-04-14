@@ -13,12 +13,16 @@ import (
 	"strings"
 )
 
-// GetSafeCachePath 将 Digest 安全地转换为缓存路径，支持跨平台（如 Windows 下禁用冒号）
+// GetSafeCachePath 将 Digest 安全地转换为缓存路径。
+// 遵循要求：在 cache 目录下创建以层哈希值为名称的目录，并在其中存储对应的层文件。
+// 例如：sha256:abc... -> cache/abc.../abc...
 func GetSafeCachePath(cacheDir, digest string) string {
-	// 将 sha256:abc... 转换为 sha256/abc... 适配多级目录
-	// 在 Windows 下 filepath.Separator 是 \，在 Linux 下是 /
-	safeDigest := strings.Replace(digest, ":", string(os.PathSeparator), 1)
-	return filepath.Join(cacheDir, safeDigest)
+	hashPart := digest
+	if idx := strings.Index(digest, ":"); idx != -1 {
+		hashPart = digest[idx+1:]
+	}
+	// 返回 cache/hash/hash
+	return filepath.Join(cacheDir, hashPart, hashPart)
 }
 
 // VerifyFileSHA256 验证文件的SHA256摘要
