@@ -1,6 +1,7 @@
-// types.go 定义了 registry 模块内部共享的数据结构和基础类型，作为各子包之间的“中立地带”以避免循环依赖。
+// model.go 定义了 registry 模块内部共享的数据结构和基础类型。
+// 该包作为叶子节点，不依赖任何其他业务包，以彻底避免循环依赖。
 
-package registry
+package model
 
 import (
 	"encoding/json"

@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"docker-relay-service/internal/config"
-	"docker-relay-service/internal/registry"
+	"docker-relay-service/internal/registry/model"
 )
 
 type Client struct {
@@ -148,7 +148,7 @@ func (c *Client) ResolvePlatform(ctx context.Context, base, repo, reference, os,
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if strings.Contains(ctype, "manifest.list") || strings.Contains(ctype, "image.index") {
-		idx, err := registry.DecodeIndex(body)
+		idx, err := model.DecodeIndex(body)
 		if err != nil {
 			return "", "", err
 		}
@@ -222,44 +222,9 @@ func (c *Client) EnsureToken(ctx context.Context, base, repo, scope string) (str
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		return c.TokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
+		return c.FetchTokenWithOverride(ctx, resp.Header.Get("Www-Authenticate"), repo, scope)
 	}
 	return "", nil
-}
-
-// GetBlobRange 获取Blob的指定字节范围
-func (c *Client) GetBlobRange(ctx context.Context, base, repo, digest string, start, end int64) (*http.Response, error) {
-	base = strings.TrimSpace(base)
-	blobURL := strings.TrimRight(base, "/") + "/v2/" + strings.TrimLeft(repo, "/") + "/blobs/" + digest
-
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, blobURL, nil)
-	if end >= 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-	} else {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
-	}
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-
-	if resp.StatusCode == http.StatusUnauthorized {
-		token, terr := c.TokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
-		if terr == nil && token != "" {
-			resp.Body.Close()
-			req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, blobURL, nil)
-			if end >= 0 {
-				req2.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-			} else {
-				req2.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
-			}
-			req2.Header.Set("Authorization", "Bearer "+token)
-			return c.http.Do(req2)
-		}
-	}
-
-	return resp, nil
 }
 
 type tokenEntry struct {
@@ -273,6 +238,11 @@ func (c *Client) tokenKey(realm, service, scope string) string {
 
 // TokenFromWwwAuthenticate 解析WWW-Authenticate头并获取Bearer token
 func (c *Client) TokenFromWwwAuthenticate(ctx context.Context, hdr string, repo string) (string, error) {
+	return c.FetchTokenWithOverride(ctx, hdr, repo, "")
+}
+
+// FetchTokenWithOverride 解析WWW-Authenticate头并获取Token，支持显式指定的 scope
+func (c *Client) FetchTokenWithOverride(ctx context.Context, hdr string, repo string, overrideScope string) (string, error) {
 	if hdr == "" {
 		return "", errors.New("missing Www-Authenticate")
 	}
@@ -283,9 +253,14 @@ func (c *Client) TokenFromWwwAuthenticate(ctx context.Context, hdr string, repo 
 	realm := params["realm"]
 	service := params["service"]
 	scope := params["scope"]
-	if scope == "" && repo != "" {
+
+	// 优先使用显式指定的 scope
+	if overrideScope != "" {
+		scope = overrideScope
+	} else if scope == "" && repo != "" {
 		scope = "repository:" + strings.TrimLeft(repo, "/") + ":pull"
 	}
+
 	if realm == "" || service == "" || scope == "" {
 		return "", fmt.Errorf("incomplete auth params: realm=%q service=%q scope=%q", realm, service, scope)
 	}
@@ -340,6 +315,40 @@ func (c *Client) TokenFromWwwAuthenticate(ctx context.Context, hdr string, repo 
 	c.tokens[key] = tokenEntry{token: token, expiry: expiry}
 	c.mu.Unlock()
 	return token, nil
+}
+
+func (c *Client) GetBlobRange(ctx context.Context, base, repo, digest string, start, end int64) (*http.Response, error) {
+	base = strings.TrimSpace(base)
+	blobURL := strings.TrimRight(base, "/") + "/v2/" + strings.TrimLeft(repo, "/") + "/blobs/" + digest
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, blobURL, nil)
+	if end >= 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	} else {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		token, terr := c.TokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
+		if terr == nil && token != "" {
+			resp.Body.Close()
+			req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, blobURL, nil)
+			if end >= 0 {
+				req2.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+			} else {
+				req2.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
+			}
+			req2.Header.Set("Authorization", "Bearer "+token)
+			return c.http.Do(req2)
+		}
+	}
+
+	return resp, nil
 }
 
 func parseAuthParams(s string) map[string]string {

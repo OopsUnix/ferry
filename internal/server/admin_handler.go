@@ -8,7 +8,7 @@ import (
 
 	"docker-relay-service/frontend"
 	"docker-relay-service/internal/monitoring"
-	"docker-relay-service/internal/registry"
+	"docker-relay-service/internal/registry/service"
 )
 
 // AdminHandler 管理端处理器
@@ -16,11 +16,11 @@ type AdminHandler struct {
 	stats          *monitoring.StatsCollector
 	base           string
 	listenAddr     string
-	multiMirrorSvc *registry.MultiMirrorService
+	multiMirrorSvc *service.MultiMirrorService
 }
 
 // NewAdminHandler 创建新的管理端处理器
-func NewAdminHandler(stats *monitoring.StatsCollector, base, listenAddr string, multiMirrorSvc *registry.MultiMirrorService) *AdminHandler {
+func NewAdminHandler(stats *monitoring.StatsCollector, base, listenAddr string, multiMirrorSvc *service.MultiMirrorService) *AdminHandler {
 	return &AdminHandler{
 		stats:          stats,
 		base:           base,

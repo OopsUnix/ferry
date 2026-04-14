@@ -3,20 +3,16 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
-	"regexp"
 	"strings"
-	"time"
 
 	"docker-relay-service/internal/config"
 	"docker-relay-service/internal/monitoring"
-	"docker-relay-service/internal/registry"
 	"docker-relay-service/internal/registry/client"
+	"docker-relay-service/internal/registry/model"
 	"docker-relay-service/internal/registry/service"
 	ulog "docker-relay-service/internal/utils"
 )
@@ -90,7 +86,7 @@ func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
 			repo := p[:idx]
 			digest := strings.TrimPrefix(p[idx+len("/blobs/"):], "/")
 			if h.accel && r.Header.Get("Range") == "" && h.multiMirrorSvc != nil {
-				req := registry.DownloadRequest{Repository: repo, Digest: digest}
+				req := model.DownloadRequest{Repository: repo, Digest: digest}
 				err := h.multiMirrorSvc.DownloadBlobStreaming(r.Context(), req, w)
 				if err == nil { return }
 			}
@@ -125,23 +121,49 @@ func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) modifyWwwAuthenticate(authHeader, host string) string {
-	scheme := "http"
-	if h.IsHTTPS { scheme = "https" }
-	return fmt.Sprintf(`Bearer realm="%s://%s/v2/auth",service="registry.docker.io"`, scheme, host)
+	if strings.Contains(authHeader, "Bearer") {
+		scheme := "http"
+		if h.IsHTTPS { scheme = "https" }
+		
+		// 提取上游的 service 名称（如果有），否则默认使用 registry.docker.io
+		serviceName := "registry.docker.io"
+		re := `service="([^"]+)"`
+		if matches := ulog.ParseFromHeader(authHeader, re); matches != "" {
+			serviceName = matches
+		}
+		
+		return fmt.Sprintf(`Bearer realm="%s://%s/v2/auth",service="%s"`, scheme, host, serviceName)
+	}
+	return authHeader
 }
 
 func (h *Handler) handleAuth(w http.ResponseWriter, r *http.Request) {
 	serviceName := r.URL.Query().Get("service")
 	scope := r.URL.Query().Get("scope")
+	
+	if serviceName == "" || scope == "" {
+		http.Error(w, "missing params", http.StatusBadRequest)
+		return
+	}
+
 	cacheKey := serviceName + ":" + scope
 	if t, ok := h.tokenCache.Get(cacheKey); ok {
+		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"token": t, "access_token": t, "expires_in": 3600})
 		return
 	}
 
-	token, _ := h.client.EnsureToken(r.Context(), h.BaseURL, "", scope)
+	// 这里的 repo 暂时留空，重点是通过 scope 获取 token
+	token, err := h.client.EnsureToken(r.Context(), h.BaseURL, "", scope)
+	if err != nil {
+		ulog.Errorf("获取上游 Token 失败: %v", err)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
 	if token != "" {
 		h.tokenCache.Set(cacheKey, token, scope, 3600)
+		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"token": token, "access_token": token, "expires_in": 3600})
 		return
 	}

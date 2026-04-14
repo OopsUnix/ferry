@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"docker-relay-service/internal/registry"
+	"docker-relay-service/internal/registry/model"
 	ulog "docker-relay-service/internal/utils"
 )
 
@@ -36,7 +36,7 @@ func NewManifestProcessor(cacheDir string, mirrors []string) *ManifestProcessor 
 func (mp *ManifestProcessor) ProcessImageRequest(
 	ctx context.Context,
 	repo, tag string,
-) (*registry.ImageManifestInfo, error) {
+) (*model.ImageManifestInfo, error) {
 	ulog.Infof("开始处理镜像请求: repository=%s, tag=%s", repo, tag)
 
 	var manifestData []byte
@@ -68,21 +68,21 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 		return nil, fmt.Errorf("无法从任何镜源获取manifest: %v", err)
 	}
 
-	manifest, err := registry.DecodeManifest(manifestData)
+	manifest, err := model.DecodeManifest(manifestData)
 	if err != nil {
 		return nil, fmt.Errorf("解析manifest失败: %v", err)
 	}
 
 	ulog.Infof("成功解析manifest: layers=%d", len(manifest.Layers))
 
-	blobs := make([]registry.BlobInfo, len(manifest.Layers))
+	blobs := make([]model.BlobInfo, len(manifest.Layers))
 	var totalSize, cachedSize int64
 
 	for i, layer := range manifest.Layers {
 		cachePath := filepath.Join(mp.cacheDir, layer.Digest)
 		exists := mp.checkCacheExists(cachePath, layer.Size)
 
-		blobs[i] = registry.BlobInfo{
+		blobs[i] = model.BlobInfo{
 			Digest:    layer.Digest,
 			Size:      layer.Size,
 			MediaType: layer.MediaType,
@@ -99,7 +99,7 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 		ulog.Debugf("Blob缓存检查: digest=%s, cached=%t", layer.Digest, exists)
 	}
 
-	result := &registry.ImageManifestInfo{
+	result := &model.ImageManifestInfo{
 		Repository: repo,
 		Tag:        tag,
 		Digest:     manifestDigest,
@@ -131,8 +131,8 @@ func (mp *ManifestProcessor) checkCacheExists(cachePath string, expectedSize int
 }
 
 // GetUncachedBlobs 获取未缓存的blob列表
-func (mp *ManifestProcessor) GetUncachedBlobs(manifestInfo *registry.ImageManifestInfo) []registry.BlobInfo {
-	var uncachedBlobs []registry.BlobInfo
+func (mp *ManifestProcessor) GetUncachedBlobs(manifestInfo *model.ImageManifestInfo) []model.BlobInfo {
+	var uncachedBlobs []model.BlobInfo
 
 	for _, blob := range manifestInfo.Blobs {
 		if !blob.Exists {

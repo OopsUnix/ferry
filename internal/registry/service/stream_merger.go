@@ -5,7 +5,6 @@ package service
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,8 +13,6 @@ import (
 	"sort"
 	"sync"
 	"time"
-
-	ulog "docker-relay-service/internal/utils"
 )
 
 // StreamMerger 流式合并器

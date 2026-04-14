@@ -11,9 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"docker-relay-service/internal/registry"
+	"docker-relay-service/internal/registry/model"
 	"docker-relay-service/internal/registry/client"
-	ulog "docker-relay-service/internal/utils"
 )
 
 // MultiMirrorService 多镜源下载服务
@@ -72,7 +71,7 @@ func NewMultiMirrorService(config *MultiMirrorConfig) (*MultiMirrorService, erro
 	}, nil
 }
 
-func (mms *MultiMirrorService) DownloadBlobStreaming(ctx context.Context, req registry.DownloadRequest, writer io.Writer) error {
+func (mms *MultiMirrorService) DownloadBlobStreaming(ctx context.Context, req model.DownloadRequest, writer io.Writer) error {
 	digestShort := req.Digest
 	if len(digestShort) > 12 { digestShort = digestShort[:12] }
 	cachePath := filepath.Join(mms.cacheDir, req.Digest)
@@ -86,7 +85,7 @@ func (mms *MultiMirrorService) DownloadBlobStreaming(ctx context.Context, req re
 	}
 	blobSize, err := mms.getBlobSize(ctx, req.Repository, req.Digest)
 	if err != nil { return err }
-	blobInfo := registry.BlobInfo{Digest: req.Digest, Size: blobSize}
+	blobInfo := model.BlobInfo{Digest: req.Digest, Size: blobSize}
 	chunkStrategy := mms.blobDownloader.CalculateBlobChunks(blobSize)
 	tempCachePath := cachePath + ".tmp"
 	cacheFile, err := os.Create(tempCachePath)

@@ -6,15 +6,12 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net/http"
 	"sort"
 	"sync"
 	"time"
 
 	"docker-relay-service/internal/config"
-	"docker-relay-service/internal/registry"
-	"docker-relay-service/internal/registry/client"
-	ulog "docker-relay-service/internal/utils"
+	"docker-relay-service/internal/registry/model"
 )
 
 const (
@@ -175,7 +172,7 @@ func (bcd *BlobChunkDownloader) CalculateBlobChunks(blobSize int64) BlobChunkStr
 	return BlobChunkStrategy{BlobDigest: "", BlobSize: blobSize, ChunkSize: chunkSize, ChunkCount: chunkCount, Chunks: chunks}
 }
 
-func (bcd *BlobChunkDownloader) DownloadBlobChunks(ctx context.Context, repo string, blobInfo registry.BlobInfo, chunks []BlobChunk) ([]ChunkResult, error) {
+func (bcd *BlobChunkDownloader) DownloadBlobChunks(ctx context.Context, repo string, blobInfo model.BlobInfo, chunks []BlobChunk) ([]ChunkResult, error) {
 	taskCh := make(chan ChunkDownloadTask, len(chunks))
 	resultCh := make(chan ChunkResult, len(chunks))
 	var wg sync.WaitGroup
@@ -238,7 +235,7 @@ func (bcd *BlobChunkDownloader) downloadChunk(ctx context.Context, task ChunkDow
 	return ChunkResult{ChunkID: task.ChunkID, Data: data, Duration: time.Since(start), MirrorURL: task.MirrorURL, Size: int64(len(data))}
 }
 
-func (bcd *BlobChunkDownloader) DownloadBlobChunksStreaming(ctx context.Context, repo string, blobInfo registry.BlobInfo, chunks []BlobChunk, chunkCh chan<- ChunkResult) error {
+func (bcd *BlobChunkDownloader) DownloadBlobChunksStreaming(ctx context.Context, repo string, blobInfo model.BlobInfo, chunks []BlobChunk, chunkCh chan<- ChunkResult) error {
 	taskCh := make(chan ChunkDownloadTask, len(chunks))
 	var wg sync.WaitGroup
 	for i := 0; i < bcd.maxConcurrency; i++ {

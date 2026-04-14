@@ -45,44 +45,6 @@ func (f *CustomFormatter) Format(entry *logrus.Entry) ([]byte, error) {
 	return []byte(line), nil
 }
 
-// FormatBytes 格式化字节数为人类可读格式（公共工具函数）
-func FormatBytes(bytes int64) string {
-	if bytes <= 0 {
-		return "0 B"
-	}
-	const unit = 1024
-	if bytes < unit {
-		return fmt.Sprintf("%d B", bytes)
-	}
-	units := []string{"B", "KB", "MB", "GB", "TB"}
-	fBytes := float64(bytes)
-	exp := 0
-	for fBytes >= unit && exp < len(units)-1 {
-		fBytes /= unit
-		exp++
-	}
-	if fBytes < 10 {
-		return fmt.Sprintf("%.2f %s", fBytes, units[exp])
-	}
-	return fmt.Sprintf("%.1f %s", fBytes, units[exp])
-}
-
-// EstimateDownloadTime 估算下载所需时间（返回人类可读字符串）
-func EstimateDownloadTime(totalSize int64, chunkCount int) string {
-	if totalSize <= 0 {
-		return "0s"
-	}
-	// 假设平均下载速度为 10MB/s (可调优)
-	// 额外为每个分片增加 0.2s 的建立连接和管理开销
-	const avgSpeed = 10 * 1024 * 1024 // 10 MB/s
-	seconds := float64(totalSize)/float64(avgSpeed) + float64(chunkCount)*0.2
-	
-	if seconds < 60 {
-		return fmt.Sprintf("%.1fs", seconds)
-	}
-	return fmt.Sprintf("%.1fm", seconds/60)
-}
-
 // InitLoggerWithConfig 初始化日志配置
 func InitLoggerWithConfig(config LogConfig) error {
 	level, err := logrus.ParseLevel(config.Level)
