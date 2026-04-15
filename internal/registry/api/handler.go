@@ -56,12 +56,14 @@ func (h *Handler) initMultiMirrorService() {
 	}
 
 	mCfg := &service.MultiMirrorConfig{
-		MirrorURLs:       mirrors,
-		MaxConnPerMirror: 4,
-		ChunkSize:        h.accPart,
-		CacheDir:         cfg.Download.Cache.Dir,
-		CacheEnabled:     true,
-		BufferSize:       1024 * 1024,
+		MirrorURLs:                   mirrors,
+		MaxConnPerMirror:             cfg.HubMirror.MaxConnPerMirror,
+		ChunkSize:                    h.accPart,
+		CacheDir:                     cfg.Download.Cache.Dir,
+		CacheEnabled:                 true,
+		BufferSize:                   1024 * 1024,
+		SentinelImage:                cfg.HubMirror.SentinelImage,
+		InitialProbeDisabledDuration: cfg.HubMirror.InitialProbeDisabledDuration,
 	}
 	svc, err := service.NewMultiMirrorService(mCfg)
 	if err == nil {

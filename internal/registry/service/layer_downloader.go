@@ -77,8 +77,10 @@ type MirrorPerformance struct {
 	ConsecutiveFailures int           `json:"consecutiveFailures"`
 	DisabledUntil       time.Time     `json:"disabledUntil"`
 	AvgDuration         time.Duration `json:"avgDuration"`
+	AvgBandwidth        float64       `json:"avgBandwidth"` // 平均带宽 (Bytes/s)
 	LastUsed            time.Time     `json:"lastUsed"`
 	Weight              float64       `json:"weight"`
+	SupportRange        bool          `json:"supportRange"` // 是否支持 Range 请求
 }
 
 type BlobChunkDownloader struct {
@@ -93,14 +95,15 @@ func NewMirrorBalancer(mirrors []string) *MirrorBalancer {
 	performance := make(map[string]*MirrorPerformance)
 	for _, mirror := range mirrors {
 		performance[mirror] = &MirrorPerformance{
-			URL:    mirror,
-			Weight: 1.0,
+			URL:          mirror,
+			Weight:       1.0,
+			SupportRange: true, // 初始假设支持
 		}
 	}
 	return &MirrorBalancer{mirrors: mirrors, performance: performance}
 }
 
-func (mb *MirrorBalancer) UpdateMirrorStats(mirrorURL string, duration time.Duration, success bool) {
+func (mb *MirrorBalancer) UpdateMirrorStats(mirrorURL string, duration time.Duration, size int64, success bool) {
 	mb.mu.Lock()
 	defer mb.mu.Unlock()
 	perf, exists := mb.performance[mirrorURL]
@@ -113,49 +116,140 @@ func (mb *MirrorBalancer) UpdateMirrorStats(mirrorURL string, duration time.Dura
 		perf.SuccessCount++
 		perf.ConsecutiveFailures = 0
 		perf.DisabledUntil = time.Time{}
+		
+		// 计算本次带宽 (Bytes/s)
+		currentBandwidth := float64(size) / duration.Seconds()
+		if duration.Seconds() < 0.001 { // 极小耗时保护
+			currentBandwidth = float64(size) * 1000
+		}
+
+		if perf.AvgDuration == 0 {
+			perf.AvgDuration = duration
+			perf.AvgBandwidth = currentBandwidth
+		} else {
+			// EMA：平滑加权移动平均
+			perf.AvgDuration = time.Duration(float64(perf.AvgDuration)*0.6 + float64(duration)*0.4)
+			perf.AvgBandwidth = perf.AvgBandwidth*0.6 + currentBandwidth*0.4
+		}
 	} else {
 		perf.FailureCount++
 		perf.ConsecutiveFailures++
-		if perf.ConsecutiveFailures >= 5 {
-			perf.DisabledUntil = time.Now().Add(24 * time.Hour)
-			ulog.Warnf("Mirror Circuit Breaker: %s 连续失败 %d 次，熔断 24 小时", mirrorURL, perf.ConsecutiveFailures)
+		// 激进熔断：连续 2 次失败即熔断
+		if perf.ConsecutiveFailures >= 2 {
+			perf.DisabledUntil = time.Now().Add(30 * time.Minute)
+			ulog.Warnf("Mirror Circuit Breaker: %s 连续失败 %d 次，进入观察期 (30m)", mirrorURL, perf.ConsecutiveFailures)
 		}
 	}
-	if perf.AvgDuration == 0 {
-		perf.AvgDuration = duration
-	} else {
-		perf.AvgDuration = time.Duration(float64(perf.AvgDuration)*0.8 + float64(duration)*0.2)
+	
+	// 权重计算逻辑升级：
+	// 1. 成功率因子
+	successRate := float64(perf.SuccessCount+1) / float64(perf.TotalRequests+1)
+	
+	// 2. 带宽敏感权重 (Speed Factor)
+	// 将带宽归一化：以 1MB/s 为基准权重 1.0
+	// 使用带宽的 1.5 次方，让快源的优势更加突出
+	speedFactor := perf.AvgBandwidth / (1024 * 1024)
+	if speedFactor < 0.1 { speedFactor = 0.1 } // 最小带宽保底
+	speedFactor = speedFactor * speedFactor // 采用平方，进一步放大极速源优势
+	
+	// 3. 一票否决
+	rangeFactor := 1.0
+	if !perf.SupportRange {
+		rangeFactor = 0.01
 	}
-	successRate := float64(perf.SuccessCount) / float64(perf.TotalRequests)
-	speedFactor := 1.0 / (float64(perf.AvgDuration.Milliseconds()) + 1)
-	perf.Weight = successRate * speedFactor * 1000
+	
+	perf.Weight = successRate * speedFactor * rangeFactor
+}
+
+func (mb *MirrorBalancer) SetRangeSupport(mirrorURL string, supported bool) {
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	if perf, exists := mb.performance[mirrorURL]; exists {
+		perf.SupportRange = supported
+	}
+}
+
+// DisableMirror 将镜源禁用一段时间
+func (mb *MirrorBalancer) DisableMirror(mirrorURL string, duration time.Duration) {
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	if perf, exists := mb.performance[mirrorURL]; exists {
+		perf.DisabledUntil = time.Now().Add(duration)
+		perf.ConsecutiveFailures = 3 // 强制触发熔断计数
+		ulog.Warnf("Mirror Disabled: %s 将被屏蔽 %v", mirrorURL, duration)
+	}
 }
 
 func (mb *MirrorBalancer) SelectBestMirror() string {
 	mb.mu.RLock()
 	defer mb.mu.RUnlock()
+	
 	if len(mb.mirrors) == 0 {
 		return ""
 	}
+
 	now := time.Now()
-	var weights []struct {
-		url    string
-		weight float64
-	}
+	var fastTier, normalTier, observationTier []string
+
 	for _, m := range mb.mirrors {
 		perf := mb.performance[m]
-		if perf.DisabledUntil.IsZero() || now.After(perf.DisabledUntil) {
-			weights = append(weights, struct {
-				url    string
-				weight float64
-			}{m, perf.Weight})
+		
+		// 过滤熔断中的源
+		if !perf.DisabledUntil.IsZero() && now.Before(perf.DisabledUntil) {
+			continue
+		}
+
+		// 分级逻辑
+		// 1. 第一梯队：耗时 < 500ms 且成功率高 (或者尚未探测完成但初始探测成功)
+		// 2. 第二梯队：耗时 < 2000ms
+		// 3. 观察区：其余
+		
+		avgDuration := perf.AvgDuration
+		if avgDuration == 0 {
+			normalTier = append(normalTier, m)
+			continue
+		}
+
+		if avgDuration < 500*time.Millisecond && perf.ConsecutiveFailures == 0 {
+			fastTier = append(fastTier, m)
+		} else if avgDuration < 2000*time.Millisecond {
+			normalTier = append(normalTier, m)
+		} else {
+			observationTier = append(observationTier, m)
 		}
 	}
-	if len(weights) == 0 {
-		return mb.mirrors[0]
+
+	// 优先从第一梯队中按权重选择
+	if len(fastTier) > 0 {
+		return mb.selectByWeight(fastTier)
 	}
-	sort.Slice(weights, func(i, j int) bool { return weights[i].weight > weights[j].weight })
-	return weights[0].url
+	// 其次从第二梯队
+	if len(normalTier) > 0 {
+		return mb.selectByWeight(normalTier)
+	}
+	// 最后观察区
+	if len(observationTier) > 0 {
+		return mb.selectByWeight(observationTier)
+	}
+
+	// 兜底：如果都不可用，强制返回第一个（可能触发重试切换）
+	return mb.mirrors[0]
+}
+
+// selectByWeight 在给定的候选集中根据权重进行排序选择 (Top-1)
+func (mb *MirrorBalancer) selectByWeight(candidates []string) string {
+	if len(candidates) == 0 {
+		return ""
+	}
+	if len(candidates) == 1 {
+		return candidates[0]
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		return mb.performance[candidates[i]].Weight > mb.performance[candidates[j]].Weight
+	})
+
+	return candidates[0]
 }
 
 func NewBlobChunkDownloaderWithPool(mirrors []string, pool *MirrorConnectionPool) *BlobChunkDownloader {
@@ -264,17 +358,17 @@ func (bcd *BlobChunkDownloader) downloadChunkWithRetry(ctx context.Context, task
 		if i > 0 {
 			oldMirror := task.MirrorURL
 			task.MirrorURL = bcd.balancer.SelectBestMirror()
-			ulog.Debugf("Retrying Chunk [%02d] (Attempt %d/%d): Switching from %s to %s", task.ChunkID, i, MaxRetries, oldMirror, task.MirrorURL)
-			time.Sleep(time.Duration(i) * time.Second)
+			ulog.Debugf("Retrying Chunk [%02d] (Attempt %d/%d): Immediate Switching from %s to %s", task.ChunkID, i, MaxRetries, oldMirror, task.MirrorURL)
+			// 取消 time.Sleep，实现零等待重试
 		}
 		res := bcd.downloadChunk(ctx, task)
 		if res.Error == nil {
-			bcd.balancer.UpdateMirrorStats(res.MirrorURL, res.Duration, true)
+			bcd.balancer.UpdateMirrorStats(res.MirrorURL, res.Duration, res.Size, true)
 			return res
 		}
 		lastErr = res.Error
 		ulog.Debugf("Chunk [%02d] failed on %s: %v", task.ChunkID, task.MirrorURL, res.Error)
-		bcd.balancer.UpdateMirrorStats(task.MirrorURL, res.Duration, false)
+		bcd.balancer.UpdateMirrorStats(task.MirrorURL, res.Duration, 0, false)
 	}
 	return ChunkResult{ChunkID: task.ChunkID, Error: lastErr, MirrorURL: task.MirrorURL}
 }
@@ -339,40 +433,80 @@ func (bcd *BlobChunkDownloader) downloadChunk(ctx context.Context, task ChunkDow
 }
 
 func (bcd *BlobChunkDownloader) DownloadBlobChunksStreaming(ctx context.Context, repo string, blobInfo model.BlobInfo, chunks []BlobChunk, chunkCh chan<- ChunkResult) error {
-	taskCh := make(chan ChunkDownloadTask, len(chunks))
+	taskCh := make(chan ChunkDownloadTask, len(chunks)*2) // 容纳对冲任务
 	var wg sync.WaitGroup
 
-	var b strings.Builder
-	b.WriteString(fmt.Sprintf("Layer (%s...) 任务指派：\n", blobInfo.Digest[:12]))
-	b.WriteString(fmt.Sprintf("Layer: %s (%d Chunks)", blobInfo.Digest, len(chunks)))
-	for i, c := range chunks {
-		prefix := "├──"
-		if i == len(chunks)-1 {
-			prefix = "└──"
-		}
-		b.WriteString(fmt.Sprintf("\n%s [%02d] %-25s -> %s", prefix, c.ChunkID, c.RangeHeader, c.MirrorURL))
-	}
-	ulog.Debug(b.String())
+	// 记录已完成的分片，用于对冲过滤
+	var mu sync.Mutex
+	completed := make(map[int]bool)
+	pendingCount := len(chunks)
 
 	for i := 0; i < bcd.maxConcurrency; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for t := range taskCh {
-				chunkCh <- bcd.downloadChunkWithRetry(ctx, t)
+				res := bcd.downloadChunkWithRetry(ctx, t)
+				
+				mu.Lock()
+				if !completed[res.ChunkID] {
+					completed[res.ChunkID] = true
+					pendingCount--
+					mu.Unlock()
+					chunkCh <- res
+				} else {
+					mu.Unlock()
+					// 如果该分片已由其他 worker 完成，则丢弃本次结果
+				}
 			}
 		}()
 	}
+
+	// 初始分片任务指派
 	for _, c := range chunks {
 		taskCh <- ChunkDownloadTask{BlobDigest: blobInfo.Digest, BlobIndex: blobInfo.Index, ChunkID: c.ChunkID, Start: c.Start, End: c.End, MirrorURL: c.MirrorURL, Repository: repo, RangeHeader: c.RangeHeader}
 	}
-	close(taskCh)
+
+	// 并发对冲 (Hedging) 监控
+	// 如果在 3 秒后还有未完成的分片，为每个未完成分片额外指派一个最优源
+	go func() {
+		time.Sleep(3 * time.Second)
+		mu.Lock()
+		if pendingCount > 0 {
+			for i, c := range chunks {
+				if !completed[i] {
+					fastest := bcd.balancer.SelectBestMirror()
+					ulog.Infof("🚀 Hedging: Chunk [%02d] 进度缓慢，指派加速源 %s 进行对冲", i, fastest)
+					taskCh <- ChunkDownloadTask{
+						BlobDigest: blobInfo.Digest, BlobIndex: blobInfo.Index, ChunkID: c.ChunkID, 
+						Start: c.Start, End: c.End, MirrorURL: fastest, 
+						Repository: repo, RangeHeader: c.RangeHeader,
+					}
+				}
+			}
+		}
+		mu.Unlock()
+
+		// 持续监控直到全部完成
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for range ticker.C {
+			mu.Lock()
+			done := pendingCount == 0
+			mu.Unlock()
+			if done {
+				close(taskCh)
+				return
+			}
+		}
+	}()
+
 	wg.Wait()
 	return nil
 }
 
-func (bcd *BlobChunkDownloader) UpdateMirrorStats(m string, d time.Duration, s bool) {
-	bcd.balancer.UpdateMirrorStats(m, d, s)
+func (bcd *BlobChunkDownloader) UpdateMirrorStats(m string, d time.Duration, size int64, s bool) {
+	bcd.balancer.UpdateMirrorStats(m, d, size, s)
 }
 func (bcd *BlobChunkDownloader) GetBalancerStats() map[string]*MirrorPerformance {
 	bcd.balancer.mu.RLock()

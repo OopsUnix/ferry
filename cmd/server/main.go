@@ -62,7 +62,7 @@ func main() {
 	}
 
 	if flags.Best {
-		dispatcher.RegistryDispatcher.ProbeMirrors(flags.Workers)
+		dispatcher.RegistryDispatcher.ProbeMirrors()
 	}
 
 	// 7. 注册路由并启动服务

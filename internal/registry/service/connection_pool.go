@@ -69,7 +69,8 @@ func NewMirrorConnectionPool(mirrors []string, maxConnections int) *MirrorConnec
 		}
 
 		for i := 0; i < maxConnections; i++ {
-			c := client.NewWithTimeout(30 * time.Second)
+			// 使用优化的客户端创建方法
+			c := client.NewOptimized(30*time.Second, maxConnections*2)
 			pool.clients[i] = c
 			pool.available <- c
 		}

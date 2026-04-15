@@ -54,9 +54,11 @@ func (d *RegistryDispatcher) GetBaseMirror() string {
 	return "https://registry-1.docker.io"
 }
 
-func (d *RegistryDispatcher) ProbeMirrors(workers int) {
+func (d *RegistryDispatcher) ProbeMirrors() {
 	svc := d.GetMultiMirrorService()
-	if svc != nil { svc.InitialProbe(context.Background(), workers) }
+	if svc != nil {
+		svc.InitialProbe(context.Background())
+	}
 }
 
 func (d *RegistryDispatcher) SetupRoutes(mux *http.ServeMux) {

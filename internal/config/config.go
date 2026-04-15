@@ -97,6 +97,12 @@ type HubMirrorConfig struct {
 	
 	// 健康检查间隔 (秒)
 	HealthCheckInterval int `mapstructure:"health_check_interval" yaml:"health_check_interval" json:"health_check_interval"`
+
+	// 哨兵探测镜像 (例如 library/alpine:latest)
+	SentinelImage string `mapstructure:"sentinel_image" yaml:"sentinel_image" json:"sentinel_image"`
+
+	// 初始探测失败后的屏蔽时间 (小时)
+	InitialProbeDisabledDuration int `mapstructure:"initial_probe_disabled_duration" yaml:"initial_probe_disabled_duration" json:"initial_probe_disabled_duration"`
 }
 
 // DefaultConfig 返回默认配置
@@ -126,9 +132,11 @@ func DefaultConfig() *Config {
 			},
 		},
 		HubMirror: HubMirrorConfig{
-			Enabled:             true,
-			MaxConnPerMirror:    4,
-			HealthCheckInterval: 300,
+			Enabled:                      true,
+			MaxConnPerMirror:             4,
+			HealthCheckInterval:          300,
+			SentinelImage:                "library/alpine:latest",
+			InitialProbeDisabledDuration: 24,
 		},
 	}
 }
@@ -217,6 +225,8 @@ func bindEnvVars(v *viper.Viper) {
 	v.BindEnv("hub_mirror.enabled", "HUBPS_HUB_MIRROR_ENABLED")
 	v.BindEnv("hub_mirror.max_conn_per_mirror", "HUBPS_HUB_MIRROR_MAX_CONN_PER_MIRROR")
 	v.BindEnv("hub_mirror.health_check_interval", "HUBPS_HUB_MIRROR_HEALTH_CHECK_INTERVAL")
+	v.BindEnv("hub_mirror.sentinel_image", "HUBPS_SENTINEL_IMAGE")
+	v.BindEnv("hub_mirror.initial_probe_disabled_duration", "HUBPS_INITIAL_PROBE_DISABLED_DURATION")
 }
 
 // Validate 验证配置

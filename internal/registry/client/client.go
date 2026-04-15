@@ -370,17 +370,24 @@ func parseAuthParams(s string) map[string]string {
 	return out
 }
 
-// NewWithTimeout 创建具有自定义超时时间的客户端
-func NewWithTimeout(timeout time.Duration) *Client {
+// NewOptimized 创建一个针对高并发、多镜源场景深度优化的HTTP客户端
+func NewOptimized(timeout time.Duration, maxIdleConnsPerHost int) *Client {
 	tr := &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
 		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 10,
-		MaxConnsPerHost:     0,
-		IdleConnTimeout:     90 * time.Second,
+		MaxIdleConns:        1000,                // 显著提高总空闲连接数
+		MaxIdleConnsPerHost: maxIdleConnsPerHost, // 动态调整每个主机的并发空闲连接
+		MaxConnsPerHost:     0,                   // 不限制总连接，由调用方(并发度)控制
+		IdleConnTimeout:     120 * time.Second,   // 延长空闲连接存活时间
 		DisableCompression:  true,
-		ForceAttemptHTTP2:   true,
+		ForceAttemptHTTP2:   true,                // 强制尝试 HTTP/2
+		WriteBufferSize:     64 * 1024,           // 增大缓冲区
+		ReadBufferSize:      64 * 1024,
 	}
 	return &Client{http: &http.Client{Transport: tr, Timeout: timeout}, tokens: make(map[string]tokenEntry)}
+}
+
+// NewWithTimeout 创建具有自定义超时时间的客户端 (保持兼容性)
+func NewWithTimeout(timeout time.Duration) *Client {
+	return NewOptimized(timeout, 10)
 }
