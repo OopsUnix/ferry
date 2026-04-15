@@ -1,0 +1,197 @@
+// engine.go 实现了 DownloadEngine 接口，是通用分片下载引擎的主控制逻辑。
+
+package core
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"docker-relay-service/internal/engine/provider"
+	"docker-relay-service/internal/engine/scheduler"
+	"docker-relay-service/internal/engine/storage"
+	"docker-relay-service/internal/engine/transport"
+	ulog "docker-relay-service/internal/utils"
+)
+
+// DefaultEngine 默认下载引擎实现
+type DefaultEngine struct {
+	storageMgr     *storage.StorageManager
+	reputation     *scheduler.ReputationStore
+	maxConcurrency int
+	httpClient     *http.Client
+	mu             sync.Mutex
+}
+
+func NewDownloadEngine(cacheDir string, maxSizeMB int, maxConcurrency int) (*DefaultEngine, error) {
+	sm, err := storage.NewStorageManager(cacheDir, maxSizeMB)
+	if err != nil {
+		return nil, err
+	}
+
+	// 初始化持久化信誉库
+	rep, _ := scheduler.NewReputationStore(filepath.Join(cacheDir, "reputation.json"))
+
+	// 初始化 HTTP 客户端 (优化连接池)
+	client := &http.Client{
+		Transport: &http.Transport{
+			MaxIdleConns:        100,
+			MaxIdleConnsPerHost: 20,
+			IdleConnTimeout:     90 * time.Second,
+		},
+		Timeout: 30 * time.Second,
+	}
+
+	return &DefaultEngine{
+		storageMgr:     sm,
+		reputation:     rep,
+		maxConcurrency: maxConcurrency,
+		httpClient:     client,
+	}, nil
+}
+
+func (e *DefaultEngine) Submit(ctx context.Context, rp provider.ResourceProvider, resourceID string) error {
+	return e.DownloadAndStream(ctx, rp, resourceID, io.Discard)
+}
+
+func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.ResourceProvider, resourceID string, writer io.Writer) error {
+	// 1. 获取元数据
+	meta, err := rp.GetMetadata(ctx, resourceID)
+	if err != nil {
+		return fmt.Errorf("failed to get metadata: %w", err)
+	}
+
+	// 2. 检查缓存 (CAS)
+	if e.storageMgr.CheckExistence(resourceID, meta.Size) {
+		ulog.Infof("命中全局 CAS 缓存: %s", resourceID[:12])
+		f, err := os.Open(e.storageMgr.GetCachePath(resourceID))
+		if err == nil {
+			defer f.Close()
+			_, err = io.Copy(writer, f)
+			return err
+		}
+	}
+
+	// 3. 准备下载环境
+	cachePath := e.storageMgr.GetCachePath(resourceID)
+	metaPath := cachePath + ".meta"
+	
+	if err := e.storageMgr.Preallocate(cachePath, meta.Size); err != nil {
+		return err
+	}
+
+	// 颗粒度 1MB 的位图记录
+	numChunks := int((meta.Size + 1024*1024 - 1) / (1024 * 1024))
+	bitmap, err := storage.NewBitmap(metaPath, numChunks)
+	if err != nil {
+		return err
+	}
+
+	// 4. 初始化调度与负载均衡
+	nodes, err := rp.GetNodes(ctx, resourceID)
+	if err != nil || len(nodes) == 0 {
+		return fmt.Errorf("no available download nodes")
+	}
+
+	balancer := scheduler.NewWeightBalancer(nodes, e.reputation)
+	sch := scheduler.NewAdaptiveScheduler(meta.Size)
+	
+	// 断点续传初始化
+	firstUnfinished := 0
+	for i := 0; i < numChunks; i++ {
+		if !bitmap.IsCompleted(i) {
+			firstUnfinished = i
+			break
+		}
+	}
+	sch.SkipAlreadyCompleted(int64(firstUnfinished) * 1024 * 1024)
+
+	// 5. 创建流式合并器
+	f, err := os.OpenFile(cachePath, os.O_RDWR, 0644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	merger := storage.NewSlidingWindowMerger(f, bitmap, meta.Size, sha256.New())
+	defer merger.Close()
+
+	// 6. 启动 Worker 池
+	pool := transport.NewWorkerPool(
+		e.maxConcurrency,
+		e.httpClient,
+		balancer,
+		sch,
+		rp,
+		resourceID,
+		f,
+		func(offset int, size int64) {
+			startIdx := offset / (1024 * 1024)
+			endIdx := int(int64(offset)+size-1) / (1024 * 1024)
+			for i := startIdx; i <= endIdx; i++ {
+				bitmap.MarkCompleted(i)
+			}
+			merger.NotifyChunkDone()
+		},
+	)
+
+	gCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var downloadErr error
+	var streamErr error
+	var wg sync.WaitGroup
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		downloadErr = pool.Start(gCtx)
+		if downloadErr != nil {
+			cancel() 
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		streamErr = merger.StreamTo(gCtx, writer)
+	}()
+
+	wg.Wait()
+
+	if downloadErr != nil {
+		return fmt.Errorf("download error: %w", downloadErr)
+	}
+	if streamErr != nil {
+		return fmt.Errorf("streaming error: %w", streamErr)
+	}
+
+	// 7. 任务完成
+	actualHash := merger.GetHash()
+	if meta.Checksum != "" && actualHash != meta.Checksum {
+		return fmt.Errorf("checksum mismatch: expected %s, got %s", meta.Checksum, actualHash)
+	}
+
+	os.Remove(metaPath) 
+	e.storageMgr.RegisterEntry(resourceID, meta.Size)
+	
+	return rp.OnCompleted(ctx, resourceID, cachePath)
+}
+
+func (e *DefaultEngine) GetStats() map[string]interface{} {
+	return map[string]interface{}{
+		"status": "active",
+	}
+}
+
+func (e *DefaultEngine) Close() error {
+	if e.reputation != nil {
+		return e.reputation.Close()
+	}
+	return nil
+}

@@ -1,0 +1,42 @@
+// core.go 定义了下载引擎的核心接口。
+
+package core
+
+import (
+	"context"
+	"io"
+
+	"docker-relay-service/internal/engine/model"
+	"docker-relay-service/internal/engine/provider"
+)
+
+// DownloadEngine 下载引擎核心接口
+type DownloadEngine interface {
+	// Submit 提交并启动下载任务
+	Submit(ctx context.Context, rp provider.ResourceProvider, resourceID string) error
+
+	// DownloadAndStream 提交下载任务并以流式方式输出（适配 Docker Proxy 场景）
+	DownloadAndStream(ctx context.Context, rp provider.ResourceProvider, resourceID string, writer io.Writer) error
+
+	// GetStats 获取全局性能统计
+	GetStats() map[string]interface{}
+
+	// Close 优雅关闭引擎，释放资源
+	Close() error
+}
+
+// SlicingPolicy 分片策略枚举
+type SlicingPolicy int
+
+const (
+	PolicyFixed     SlicingPolicy = iota // 固定分片 (Fixed Chunking)
+	PolicyAdaptive                       // 自适应分片 (Adaptive Slicing)
+)
+
+// SlicingStrategy 分片算法策略接口
+type SlicingStrategy interface {
+	// CalculateNextRange 获取下一个待下载的范围（拉取式调度关键）
+	// metadata: 资源元数据
+	// node: 申请任务的节点画像
+	CalculateNextRange(metadata *model.ResourceMetadata, node *model.NodePerformance) (*model.DownloadRange, bool)
+}

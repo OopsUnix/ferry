@@ -1,0 +1,159 @@
+// manager.go 实现了存储管理器，提供空间预分配、内容寻址（CAS）及缓存淘汰功能。
+
+package storage
+
+import (
+	"container/list"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	ulog "docker-relay-service/internal/utils"
+)
+
+// StorageManager 存储管理器
+type StorageManager struct {
+	cacheDir string
+	maxSize  int64 // 最大缓存容量 (字节)
+	mu       sync.Mutex
+	lru      *list.List
+	entries  map[string]*list.Element
+}
+
+type cacheEntry struct {
+	id       string
+	path     string
+	size     int64
+	lastUsed time.Time
+}
+
+// NewStorageManager 创建存储管理器
+func NewStorageManager(cacheDir string, maxSizeMB int) (*StorageManager, error) {
+	if err := os.MkdirAll(cacheDir, 0755); err != nil {
+		return nil, err
+	}
+
+	sm := &StorageManager{
+		cacheDir: cacheDir,
+		maxSize:  int64(maxSizeMB) * 1024 * 1024,
+		lru:      list.New(),
+		entries:  make(map[string]*list.Element),
+	}
+
+	// 初始扫描缓存目录建立 LRU
+	sm.scanCache()
+	return sm, nil
+}
+
+// Preallocate 预分配文件空间
+func (sm *StorageManager) Preallocate(path string, size int64) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	// 跨平台空洞文件预分配
+	if err := f.Truncate(size); err != nil {
+		return fmt.Errorf("failed to preallocate file: %w", err)
+	}
+
+	return nil
+}
+
+// GetCachePath 根据资源 ID (通常为 SHA256) 获取缓存路径
+func (sm *StorageManager) GetCachePath(id string) string {
+	// 实现内容寻址 (CAS) 路径：cacheDir/id[0:2]/id
+	prefix := ""
+	if len(id) > 2 {
+		prefix = id[:2]
+	}
+	return filepath.Join(sm.cacheDir, prefix, id)
+}
+
+// CheckExistence 检查资源是否已完全缓存
+func (sm *StorageManager) CheckExistence(id string, expectedSize int64) bool {
+	path := sm.GetCachePath(id)
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	
+	exists := info.Size() == expectedSize
+	if exists {
+		sm.MarkUsed(id)
+	}
+	return exists
+}
+
+// MarkUsed 标记缓存条目被使用 (更新 LRU)
+func (sm *StorageManager) MarkUsed(id string) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	if el, ok := sm.entries[id]; ok {
+		el.Value.(*cacheEntry).lastUsed = time.Now()
+		sm.lru.MoveToFront(el)
+	}
+}
+
+// RegisterEntry 将新下载完成的文件注册进 LRU
+func (sm *StorageManager) RegisterEntry(id string, size int64) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	path := sm.GetCachePath(id)
+	entry := &cacheEntry{
+		id:       id,
+		path:     path,
+		size:     size,
+		lastUsed: time.Now(),
+	}
+
+	if el, ok := sm.entries[id]; ok {
+		sm.lru.Remove(el)
+	}
+	
+	el := sm.lru.PushFront(entry)
+	sm.entries[id] = el
+
+	// 触发淘汰逻辑
+	sm.evictIfNecessary()
+}
+
+func (sm *StorageManager) scanCache() {
+	filepath.Walk(sm.cacheDir, func(path string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			id := filepath.Base(path)
+			// 简单假设 ID 为文件名
+			sm.RegisterEntry(id, info.Size())
+		}
+		return nil
+	})
+}
+
+func (sm *StorageManager) evictIfNecessary() {
+	var currentSize int64
+	for el := sm.lru.Front(); el != nil; el = el.Next() {
+		currentSize += el.Value.(*cacheEntry).size
+	}
+
+	for currentSize > sm.maxSize && sm.lru.Len() > 0 {
+		el := sm.lru.Back()
+		entry := el.Value.(*cacheEntry)
+		
+		ulog.Infof("LRU 淘汰: 清理缓存文件 %s (%s)", entry.id, ulog.FormatBytes(entry.size))
+		os.Remove(entry.path)
+		
+		currentSize -= entry.size
+		delete(sm.entries, entry.id)
+		sm.lru.Remove(el)
+	}
+}
