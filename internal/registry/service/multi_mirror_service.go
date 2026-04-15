@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"docker-relay-service/internal/registry/client"
@@ -30,18 +32,20 @@ type MultiMirrorService struct {
 }
 
 type MultiMirrorConfig struct {
-	MirrorURLs       []string      `json:"mirror_urls"`
-	MaxConnPerMirror int           `json:"max_conn_per_mirror"`
-	ChunkSize        int64         `json:"chunk_size"`
-	MaxConcurrency   int           `json:"max_concurrency"`
-	CacheDir         string        `json:"cache_dir"`
-	CacheEnabled     bool          `json:"cache_enabled"`
-	ConnectTimeout   time.Duration `json:"connect_timeout"`
-	ReadTimeout      time.Duration `json:"read_timeout"`
-	MaxRetries       int           `json:"max_retries"`
-	RetryDelay       time.Duration `json:"retry_delay"`
-	BufferSize       int           `json:"buffer_size"`
-	MaxMemoryUsage   int64         `json:"max_memory_usage"`
+	MirrorURLs                   []string      `json:"mirror_urls"`
+	MaxConnPerMirror             int           `json:"max_conn_per_mirror"`
+	ChunkSize                    int64         `json:"chunk_size"`
+	MaxConcurrency               int           `json:"max_concurrency"`
+	CacheDir                     string        `json:"cache_dir"`
+	CacheEnabled                 bool          `json:"cache_enabled"`
+	ConnectTimeout               time.Duration `json:"connect_timeout"`
+	ReadTimeout                  time.Duration `json:"read_timeout"`
+	MaxRetries                   int           `json:"max_retries"`
+	RetryDelay                   time.Duration `json:"retry_delay"`
+	BufferSize                   int           `json:"buffer_size"`
+	MaxMemoryUsage               int64         `json:"max_memory_usage"`
+	SentinelImage                string        `json:"sentinel_image"`
+	InitialProbeDisabledDuration int           `json:"initial_probe_disabled_duration"`
 }
 
 type ServiceStats struct {
@@ -179,36 +183,142 @@ func (mms *MultiMirrorService) getBlobSize(ctx context.Context, repository, dige
 	return 0, fmt.Errorf("无法获取大小")
 }
 
-func (mms *MultiMirrorService) InitialProbe(ctx context.Context, workers int) {
-	mirrors := mms.config.MirrorURLs
-	if workers <= 0 {
-		workers = 1
+func (mms *MultiMirrorService) InitialProbe(ctx context.Context) {
+	sentinel := mms.config.SentinelImage
+	if sentinel == "" {
+		sentinel = "library/alpine:latest"
 	}
-	sem := make(chan struct{}, workers)
-	results := make(chan bool, len(mirrors))
+	ulog.Infof("🚀 正在启动镜源实战化探测 (哨兵镜像: %s)...", sentinel)
+
+	// 解析仓库和标签
+	sentinelParts := strings.Split(sentinel, ":")
+	repo := sentinelParts[0]
+	tag := "latest"
+	if len(sentinelParts) > 1 {
+		tag = sentinelParts[1]
+	}
+	
+	// 如果 repo 不包含 /，则补全 library/ 前缀 (Docker Hub 规范)
+	if !strings.Contains(repo, "/") {
+		repo = "library/" + repo
+	}
+
+	// 1. 获取清单以寻找探测用的 Blob
+	manifestInfo, err := mms.manifestProcessor.ProcessImageRequest(ctx, repo, tag)
+	if err != nil || len(manifestInfo.Blobs) == 0 {
+		ulog.Warnf("探测预处理失败: 无法获取清单 (%v)", err)
+		return
+	}
+
+	// 2. 选择一个大于 1MB 的层
+	var probeBlob *model.BlobInfo
+	for _, b := range manifestInfo.Blobs {
+		if b.Size > 1024*1024 {
+			probeBlob = &b
+			break
+		}
+	}
+	if probeBlob == nil {
+		probeBlob = &manifestInfo.Blobs[0]
+	}
+
+	ulog.Infof("选中探测目标: %s (大小: %s)", probeBlob.Digest[:12], ulog.FormatBytes(probeBlob.Size))
+
+	// 3. 并发探测所有镜源
+	mirrors := mms.config.MirrorURLs
+	disabledDuration := time.Duration(mms.config.InitialProbeDisabledDuration) * time.Hour
+	if disabledDuration == 0 {
+		disabledDuration = 24 * time.Hour
+	}
+
+	var wg sync.WaitGroup
+	var successCount, limitedCount, failCount int32
+	totalCount := int32(len(mirrors))
+
 	for _, m := range mirrors {
-		m := m
-		sem <- struct{}{}
-		go func() {
-			defer func() { <-sem }()
-			c, err := mms.connectionPool.GetClient(m)
+		wg.Add(1)
+		go func(mirror string) {
+			defer wg.Done()
+
+			start := time.Now()
+			c, err := mms.connectionPool.GetClient(mirror)
 			if err != nil {
-				results <- false
+				ulog.Warnf("探测失败 [%s]: 无法获取客户端 - %v", mirror, err)
+				mms.DisableMirror(mirror, disabledDuration)
+				atomic.AddInt32(&failCount, 1)
 				return
 			}
-			defer mms.connectionPool.ReturnClient(m, c)
-			code, _ := c.PingV2(ctx, m)
-			results <- (code == 200 || code == 401)
-		}()
+			defer mms.connectionPool.ReturnClient(mirror, c)
+
+			// 发起 1MB 的 Range 请求进行实战测速
+			probeSize := int64(1024 * 1024)
+			if probeSize > probeBlob.Size {
+				probeSize = probeBlob.Size
+			}
+
+			resp, err := c.GetBlobRange(ctx, mirror, repo, probeBlob.Digest, 0, probeSize-1)
+			if err != nil {
+				ulog.Warnf("探测失败 [%s]: 请求异常 - %v", mirror, err)
+				mms.DisableMirror(mirror, disabledDuration)
+				atomic.AddInt32(&failCount, 1)
+				return
+			}
+			defer resp.Body.Close()
+
+			// 检查 403 鉴权
+			if resp.StatusCode == http.StatusForbidden {
+				ulog.Warnf("探测失败 [%s]: 403 Forbidden (鉴权拒绝)", mirror)
+				mms.DisableMirror(mirror, disabledDuration)
+				atomic.AddInt32(&failCount, 1)
+				return
+			}
+
+			// 检查 Range 支持情况
+			if resp.StatusCode == http.StatusOK {
+				// 虽然返回了数据，但不支持 Range (返回了全量)
+				ulog.Infof("探测完成 [%s]: 不支持 Range 请求，已下调权重", mirror)
+				mms.blobDownloader.balancer.SetRangeSupport(mirror, false)
+				mms.UpdateMirrorStats(mirror, time.Since(start), probeSize, true)
+				atomic.AddInt32(&limitedCount, 1)
+				return
+			}
+
+			if resp.StatusCode != http.StatusPartialContent {
+				ulog.Warnf("探测失败 [%s]: 意外的状态码 %d", mirror, resp.StatusCode)
+				mms.DisableMirror(mirror, disabledDuration)
+				atomic.AddInt32(&failCount, 1)
+				return
+			}
+
+			// 读取 1MB 数据以测试带宽
+			_, err = io.CopyN(io.Discard, resp.Body, probeSize)
+			duration := time.Since(start)
+
+			if err != nil {
+				ulog.Warnf("探测失败 [%s]: 读取数据中断 - %v", mirror, err)
+				mms.DisableMirror(mirror, disabledDuration)
+				atomic.AddInt32(&failCount, 1)
+			} else {
+				ulog.Infof("探测成功 [%s]: 1MB 耗时 %v", mirror, duration.Truncate(time.Millisecond))
+				mms.UpdateMirrorStats(mirror, duration, probeSize, true)
+				atomic.AddInt32(&successCount, 1)
+			}
+		}(m)
 	}
-	for i := 0; i < len(mirrors); i++ {
-		<-results
+	wg.Wait()
+	ulog.Infof("✅ 镜源采样探测完成，已建立初始权重画像 (总数: %d, 可用: %d, 受限: %d, 失败: %d)", 
+		totalCount, successCount, limitedCount, failCount)
+}
+
+func (mms *MultiMirrorService) UpdateMirrorStats(m string, d time.Duration, size int64, s bool) {
+	if mms.blobDownloader != nil {
+		mms.blobDownloader.UpdateMirrorStats(m, d, size, s)
 	}
 }
 
-func (mms *MultiMirrorService) UpdateMirrorStats(m string, d time.Duration, s bool) {
+func (mms *MultiMirrorService) DisableMirror(m string, duration time.Duration) {
 	if mms.blobDownloader != nil {
-		mms.blobDownloader.UpdateMirrorStats(m, d, s)
+		mms.blobDownloader.balancer.DisableMirror(m, duration)
 	}
 }
 

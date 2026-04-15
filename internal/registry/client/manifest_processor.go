@@ -62,14 +62,15 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 
 	// 处理索引 (Index)
 	if strings.Contains(contentType, "index") || strings.Contains(contentType, "list") {
-		return mp.handleManifestIndex(body, repo, tag)
+		return mp.handleManifestIndex(ctx, body, repo, tag)
 	}
 
 	// 处理单清单 (Manifest)
 	return mp.handleSingleManifest(body, repo, tag)
-	}
+}
+
 // handleManifestIndex 处理多架构索引展示
-func (mp *ManifestProcessor) handleManifestIndex(body []byte, repo, tag string) (*model.ImageManifestInfo, error) {
+func (mp *ManifestProcessor) handleManifestIndex(ctx context.Context, body []byte, repo, tag string) (*model.ImageManifestInfo, error) {
 	index, err := model.DecodeIndex(body)
 	if err != nil {
 		return nil, err
@@ -94,6 +95,13 @@ func (mp *ManifestProcessor) handleManifestIndex(body []byte, repo, tag string) 
 	}
 
 	ulog.Debug(b.String())
+
+	// 如果清单列表不为空，自动下钻到第一个清单以获取层信息（主要用于探测和直接拉取）
+	if len(index.Manifests) > 0 {
+		targetDigest := index.Manifests[0].Digest
+		return mp.ProcessImageRequest(ctx, repo, targetDigest)
+	}
+
 	return &model.ImageManifestInfo{Repository: repo, Tag: tag}, nil
 }
 
