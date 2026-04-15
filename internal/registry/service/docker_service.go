@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,8 +51,9 @@ func NewDockerService(cfg *DockerConfig) (*DockerService, error) {
 	cp := NewMirrorConnectionPool(cfg.MirrorURLs, cfg.MaxConnPerMirror)
 	mp := client.NewManifestProcessor(cfg.CacheDir, cfg.MirrorURLs)
 
-	// 初始化通用引擎
-	engine, err := core.NewDownloadEngine(cfg.CacheDir, cfg.CacheMaxSizeGB*1024, cfg.Engine)
+	// 初始化通用引擎，使用 docker 子目录进行模块化隔离
+	dockerCacheDir := filepath.Join(cfg.CacheDir, "docker")
+	engine, err := core.NewDownloadEngine(dockerCacheDir, cfg.CacheMaxSizeGB*1024, cfg.Engine)
 	if err != nil {
 		return nil, fmt.Errorf("failed to init download engine: %w", err)
 	}
@@ -67,14 +69,13 @@ func NewDockerService(cfg *DockerConfig) (*DockerService, error) {
 
 // DownloadBlobStreaming 提交下载请求至通用引擎
 func (ds *DockerService) DownloadBlobStreaming(ctx context.Context, req model.DownloadRequest, writer io.Writer) error {
-	dp := NewDockerResourceProvider(ds.manifestProcessor.GetClient(), ds.connectionPool, ds.config.MirrorURLs, req.Repository)
-
-	// 如果 ChunkSize <= 0，引擎将采用自适应分片（默认行为）
-	// 这里目前主要透传 ResourceProvider 即可，分片决策由引擎内部 Scheduler 动态执行
-	ulog.Debugf("正在通过通用引擎调度下载 (模式: %s): %s/%s",
-		ds.getDownloadMode(), req.Repository, req.Digest[:12])
-
+	dp := ds.GetResourceProvider(req.Repository)
 	return ds.engine.DownloadAndStream(ctx, dp, req.Digest, writer)
+}
+
+// GetResourceProvider 获取资源提供者
+func (ds *DockerService) GetResourceProvider(repository string) *DockerResourceProvider {
+	return NewDockerResourceProvider(ds.manifestProcessor.GetClient(), ds.connectionPool, ds.config.MirrorURLs, repository)
 }
 
 func (ds *DockerService) getDownloadMode() string {

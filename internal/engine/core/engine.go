@@ -93,6 +93,10 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 	// 动态计算位图精度 (根据配置的 SliceSizeKB)
 	sliceSize := int64(e.config.SliceSizeKB) * 1024
 	numChunks := int((meta.Size + sliceSize - 1) / sliceSize)
+
+	ulog.Debugf("🧩 Blob Partitioning Strategy (%s): Total %s, SliceSize: %d KB, Total Slices: %d",
+		resourceID[:12], ulog.FormatBytes(meta.Size), e.config.SliceSizeKB, numChunks)
+
 	bitmap, err := storage.NewBitmap(metaPath, numChunks)
 	if err != nil {
 		return err
@@ -124,7 +128,7 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 	}
 	defer f.Close()
 
-	merger := storage.NewSlidingWindowMerger(f, bitmap, meta.Size, sha256.New())
+	merger := storage.NewSlidingWindowMerger(f, bitmap, meta.Size, sliceSize, sha256.New())
 	defer merger.Close()
 
 	// 6. 启动 Worker 池
@@ -176,7 +180,6 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 		return fmt.Errorf("streaming error: %w", streamErr)
 	}
 
-	// 7. 任务完成
 	actualHash := merger.GetHash()
 	if meta.Checksum != "" && actualHash != meta.Checksum {
 		return fmt.Errorf("checksum mismatch: expected %s, got %s", meta.Checksum, actualHash)

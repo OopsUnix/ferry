@@ -18,6 +18,7 @@ type SlidingWindowMerger struct {
 	file         *os.File
 	bitmap       *Bitmap
 	totalSize    int64
+	sliceSize    int64
 	cursor       int64
 	mu           sync.Mutex
 	cond         *sync.Cond
@@ -26,11 +27,12 @@ type SlidingWindowMerger struct {
 	closed       bool
 }
 
-func NewSlidingWindowMerger(f *os.File, b *Bitmap, totalSize int64, h hash.Hash) *SlidingWindowMerger {
+func NewSlidingWindowMerger(f *os.File, b *Bitmap, totalSize int64, sliceSize int64, h hash.Hash) *SlidingWindowMerger {
 	m := &SlidingWindowMerger{
 		file:      f,
 		bitmap:    b,
 		totalSize: totalSize,
+		sliceSize: sliceSize,
 		hasher:    h,
 		checkHash: h != nil,
 	}
@@ -55,10 +57,22 @@ func (m *SlidingWindowMerger) ReadWithContext(ctx context.Context, p []byte) (n 
 			return 0, io.ErrClosedPipe
 		}
 
-		chunkIdx := int(m.cursor / (1024 * 1024))
+		chunkIdx := int(m.cursor / m.sliceSize)
 		if m.bitmap.IsCompleted(chunkIdx) {
+			// 计算当前分片剩余可读字节数，确保不跨越未完成的分片
+			remainingInChunk := m.sliceSize - (m.cursor % m.sliceSize)
+			readLen := int64(len(p))
+			if readLen > remainingInChunk {
+				readLen = remainingInChunk
+			}
+			
+			// 确保不读取超出文件总大小的数据
+			if m.cursor + readLen > m.totalSize {
+				readLen = m.totalSize - m.cursor
+			}
+
 			m.mu.Unlock()
-			n, err = m.file.ReadAt(p, m.cursor)
+			n, err = m.file.ReadAt(p[:readLen], m.cursor)
 			m.mu.Lock()
 			
 			if n > 0 {

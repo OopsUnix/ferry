@@ -37,18 +37,12 @@ type WorkerPool struct {
 	destFile       *os.File
 	onChunkDone    func(index int, size int64)
 
-	// 对冲监控
+	// 状态管理
 	mu          sync.Mutex
-	activeTasks map[int]*ActiveTask // Key: Start Offset
-	completed   map[int]bool
+	activeTasks map[int64]*ActiveTask // Key: Start Offset
+	completed   map[int64]bool        // Key: Start Offset
+	rangeLocks  map[int64]*sync.Mutex // Key: Start Offset (分片级写锁)
 	hedgeCount  int32
-}
-
-func (p *WorkerPool) GetStats() map[string]interface{} {
-	return map[string]interface{}{
-		"active_tasks": len(p.activeTasks),
-		"hedge_count":  atomic.LoadInt32(&p.hedgeCount),
-	}
 }
 
 func NewWorkerPool(
@@ -70,16 +64,36 @@ func NewWorkerPool(
 		resourceID:     resID,
 		destFile:       file,
 		onChunkDone:    cb,
-		activeTasks:    make(map[int]*ActiveTask),
-		completed:      make(map[int]bool),
+		activeTasks:    make(map[int64]*ActiveTask),
+		completed:      make(map[int64]bool),
+		rangeLocks:     make(map[int64]*sync.Mutex),
 	}
+}
+
+func (p *WorkerPool) GetStats() map[string]interface{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return map[string]interface{}{
+		"active_tasks": len(p.activeTasks),
+		"hedge_count":  atomic.LoadInt32(&p.hedgeCount),
+	}
+}
+
+func (p *WorkerPool) getRangeLock(offset int64) *sync.Mutex {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if l, ok := p.rangeLocks[offset]; ok {
+		return l
+	}
+	l := &sync.Mutex{}
+	p.rangeLocks[offset] = l
+	return l
 }
 
 func (p *WorkerPool) Start(ctx context.Context) error {
 	var wg sync.WaitGroup
 	errCh := make(chan error, p.maxConcurrency+1)
 	
-	// 启动对冲监控协程
 	ctxChild, cancel := context.WithCancel(ctx)
 	defer cancel()
 	
@@ -104,9 +118,13 @@ func (p *WorkerPool) Start(ctx context.Context) error {
 						return
 					}
 
+					// 🎯 实时申领日志
+					ulog.Debugf("🎯 Node [%s] claimed range [%d-%d] (%s)", 
+						bestNode, dr.Start, dr.End, ulog.FormatBytes(dr.End-dr.Start+1))
+
 					// 注册为活动任务
 					p.mu.Lock()
-					p.activeTasks[int(dr.Start)] = &ActiveTask{
+					p.activeTasks[dr.Start] = &ActiveTask{
 						Range: dr, StartTime: time.Now(), MirrorURL: bestNode,
 					}
 					p.mu.Unlock()
@@ -115,11 +133,20 @@ func (p *WorkerPool) Start(ctx context.Context) error {
 					
 					// 清理活动任务
 					p.mu.Lock()
-					delete(p.activeTasks, int(dr.Start))
-					p.completed[int(dr.Start)] = true
+					delete(p.activeTasks, dr.Start)
 					p.mu.Unlock()
 
 					if err != nil {
+						// 如果 Context 已经取消且任务已标记完成，则不视为错误
+						p.mu.Lock()
+						done := p.completed[dr.Start]
+						p.mu.Unlock()
+						
+						if done {
+							continue
+						}
+
+						ulog.Errorf("分片下载失败 [%d-%d]: %v", dr.Start, dr.End, err)
 						errCh <- err
 						cancel()
 						return
@@ -142,7 +169,7 @@ func (p *WorkerPool) Start(ctx context.Context) error {
 
 // monitorHedging 监控长尾任务并触发对冲
 func (p *WorkerPool) monitorHedging(ctx context.Context) {
-	ticker := time.NewTicker(1 * time.Second)
+	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
@@ -152,14 +179,14 @@ func (p *WorkerPool) monitorHedging(ctx context.Context) {
 		case <-ticker.C:
 			p95 := p.balancer.GetP95Latency()
 			threshold := time.Duration(float64(p95) * 1.5)
-			if threshold < 5*time.Second {
-				threshold = 5 * time.Second
+			if threshold < 3*time.Second {
+				threshold = 3 * time.Second
 			}
 
 			p.mu.Lock()
 			var toHedge []*ActiveTask
-			for _, task := range p.activeTasks {
-				if !task.IsHedged && time.Since(task.StartTime) > threshold {
+			for offset, task := range p.activeTasks {
+				if !task.IsHedged && !p.completed[offset] && time.Since(task.StartTime) > threshold {
 					task.IsHedged = true
 					toHedge = append(toHedge, task)
 				}
@@ -168,17 +195,17 @@ func (p *WorkerPool) monitorHedging(ctx context.Context) {
 
 			for _, task := range toHedge {
 				fastest := p.balancer.SelectBestNode()
+				if fastest == task.MirrorURL {
+					continue // 避免在同一个慢节点上对冲
+				}
+				
+				atomic.AddInt32(&p.hedgeCount, 1)
 				ulog.Debugf("🚀 Hedging Triggered: Range [%d-%d] is slow on %s, hedging with %s (P95: %v)", 
 					task.Range.Start, task.Range.End, task.MirrorURL, fastest, p95.Truncate(time.Millisecond))
 				
-				// 启动一个临时的对冲 Worker
 				go func(t *ActiveTask, node string) {
 					worker := NewDownloadWorker(-1, p.client, p.provider, p.resourceID, p.destFile)
-					p.executeWithRetry(ctx, worker, node, t.Range)
-					
-					p.mu.Lock()
-					p.completed[int(t.Range.Start)] = true
-					p.mu.Unlock()
+					_ = p.executeWithRetry(ctx, worker, node, t.Range)
 				}(task, fastest)
 			}
 		}
@@ -187,10 +214,14 @@ func (p *WorkerPool) monitorHedging(ctx context.Context) {
 
 func (p *WorkerPool) executeWithRetry(ctx context.Context, w *DownloadWorker, node string, r *model.DownloadRange) error {
 	maxRetries := 3
+	
+	// 获取该分片的专用写锁
+	rangeLock := p.getRangeLock(r.Start)
+
 	for i := 0; i <= maxRetries; i++ {
-		// 检查任务是否已由其他对冲 Worker 完成
+		// 1. 快速检查是否已有其他 Worker 完成了该任务
 		p.mu.Lock()
-		if p.completed[int(r.Start)] && i > 0 {
+		if p.completed[r.Start] {
 			p.mu.Unlock()
 			return nil
 		}
@@ -199,23 +230,27 @@ func (p *WorkerPool) executeWithRetry(ctx context.Context, w *DownloadWorker, no
 		currentNode := node
 		if i > 0 {
 			currentNode = p.balancer.SelectBestNode()
-			delay := time.Duration(math.Pow(2, float64(i))) * time.Second
+			delay := time.Duration(math.Pow(2, float64(i-1))) * 500 * time.Millisecond
 			
-			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
-				timer.Stop()
 				return ctx.Err()
-			case <-timer.C:
+			case <-time.After(delay):
 			}
 		}
 
+		// 2. 执行下载操作 (内部会进行 HTTP 请求，但不立即写锁)
 		res, err := w.Execute(ctx, currentNode, r)
+		
 		if err == nil {
-			// 再次检查是否已经有人完成，防止重复标记位图
+			// 3. 核心保护逻辑：尝试获取分片写锁并标记完成
+			rangeLock.Lock()
+			
 			p.mu.Lock()
-			alreadyDone := p.completed[int(r.Start)]
-			p.completed[int(r.Start)] = true
+			alreadyDone := p.completed[r.Start]
+			if !alreadyDone {
+				p.completed[r.Start] = true
+			}
 			p.mu.Unlock()
 
 			if !alreadyDone {
@@ -224,11 +259,21 @@ func (p *WorkerPool) executeWithRetry(ctx context.Context, w *DownloadWorker, no
 					p.onChunkDone(int(r.Start), res.Size)
 				}
 			}
+			rangeLock.Unlock()
 			return nil
 		}
 
 		p.balancer.UpdateStats(currentNode, 0, 0, false)
-		ulog.Warnf("Range [%d-%d] failed on %s: %v", r.Start, r.End, currentNode, err)
+		// 只有在重试到最后一次且仍未由其他节点完成时，才打印警告
+		p.mu.Lock()
+		doneByOthers := p.completed[r.Start]
+		p.mu.Unlock()
+
+		if !doneByOthers {
+			ulog.Warnf("Range [%d-%d] failed on %s (Attempt %d): %v", r.Start, r.End, currentNode, i+1, err)
+		} else {
+			return nil // 已有他人完成，优雅退出
+		}
 	}
 
 	return fmt.Errorf("range [%d-%d] failed after %d retries", r.Start, r.End, maxRetries)

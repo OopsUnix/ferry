@@ -127,11 +127,23 @@ func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
 			repo := p[:idx]
 			digest := strings.TrimPrefix(p[idx+len("/blobs/"):], "/")
 			if h.accel && r.Header.Get("Range") == "" && h.dockerSvc != nil {
-				req := model.DownloadRequest{Repository: repo, Digest: digest}
-				err := h.dockerSvc.DownloadBlobStreaming(r.Context(), req, w)
+				dp := h.dockerSvc.GetResourceProvider(repo)
+				meta, err := dp.GetMetadata(r.Context(), digest)
 				if err == nil {
+					// 设置响应头
+					w.Header().Set("Content-Length", fmt.Sprintf("%d", meta.Size))
+					w.Header().Set("Content-Type", "application/octet-stream")
+					w.Header().Set("Docker-Content-Digest", digest)
+					w.Header().Set("Accept-Ranges", "bytes")
+					w.WriteHeader(http.StatusOK)
+
+					req := model.DownloadRequest{Repository: repo, Digest: digest}
+					if err := h.dockerSvc.DownloadBlobStreaming(r.Context(), req, w); err != nil {
+						ulog.Errorf("加速流式下载失败 (%s): %v", digest[:12], err)
+					}
 					return
 				}
+				ulog.Warnf("获取元数据失败，回退到代理模式: %v", err)
 			}
 		}
 	}

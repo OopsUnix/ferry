@@ -61,15 +61,20 @@ func (w *DownloadWorker) Execute(ctx context.Context, node string, r *model.Down
 		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 
-	// 写入文件指定位置 (WriteAt 实现零偏移拷贝逻辑)
-	// 使用带缓冲的写入以提高 IO 效率
-	size := r.End - r.Start + 1
-	
-	// 创建一个局部 SectionWriter 确保并发写入安全
-	// 注意：os.File.WriteAt 本身是线程安全的
-	n, err := w.copyToDest(resp.Body, r.Start, size)
+	// 1. 严格校验 Content-Length
+	expectedSize := r.End - r.Start + 1
+	if resp.ContentLength > 0 && resp.ContentLength != expectedSize {
+		return nil, fmt.Errorf("content-length mismatch: expected %d, got %d", expectedSize, resp.ContentLength)
+	}
+
+	// 2. 写入文件并校验实际下载长度
+	n, err := w.copyToDest(resp.Body, r.Start, expectedSize)
 	if err != nil {
 		return nil, fmt.Errorf("write error: %w", err)
+	}
+
+	if n != expectedSize {
+		return nil, fmt.Errorf("incomplete download: expected %d, got %d", expectedSize, n)
 	}
 
 	return &model.ChunkResult{

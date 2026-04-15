@@ -110,12 +110,26 @@ func (wb *WeightBalancer) SelectBestNode() string {
 	var bestNode string
 	maxSample := -1.0
 
+	// 统一获取最新的信誉先验（含冷却状态）
 	for url, p := range wb.performance {
+		// 1. 内存级硬隔离 (10分钟禁用)
 		if !p.DisabledUntil.IsZero() && now.Before(p.DisabledUntil) {
 			continue
 		}
 
+		// 2. 检查持久化信誉库中的冷却状态
+		if wb.reputation != nil {
+			alpha, beta := wb.reputation.GetInitialAlphaBeta(url)
+			// 如果 beta 远大于 alpha (由冷却机制引起)，则极大降低其选中概率
+			// 甚至可以在冷却期内直接跳过，给其他节点机会
+			if beta > alpha*2.0 && beta > 50 {
+				continue 
+			}
+		}
+
 		s := wb.stats[url]
+		// Thompson 采样：从 Beta(alpha, beta) 分布中采样
+		// 简化版实现：利用随机扰动模拟探索
 		expectation := s.alpha / (s.alpha + s.beta)
 		exploration := rand.Float64() * (1.0 / (s.alpha + 0.1))
 		sample := expectation + exploration
@@ -126,6 +140,7 @@ func (wb *WeightBalancer) SelectBestNode() string {
 		}
 	}
 
+	// 兜底策略：如果所有节点都在冷却或异常，随机选一个非完全禁用的
 	if bestNode == "" {
 		for url := range wb.performance {
 			return url

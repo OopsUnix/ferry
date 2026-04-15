@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -68,14 +69,17 @@ func (sm *StorageManager) Preallocate(path string, size int64) error {
 	return nil
 }
 
-// GetCachePath 根据资源 ID (通常为 SHA256) 获取缓存路径
+// GetCachePath 根据资源 ID 获取缓存路径
 func (sm *StorageManager) GetCachePath(id string) string {
-	// 实现内容寻址 (CAS) 路径：cacheDir/id[0:2]/id
-	prefix := ""
-	if len(id) > 2 {
-		prefix = id[:2]
+	// 1. 处理 Windows 兼容性：去除 "sha256:" 前缀或替换冒号
+	hash := id
+	if strings.HasPrefix(id, "sha256:") {
+		hash = id[7:]
 	}
-	return filepath.Join(sm.cacheDir, prefix, id)
+	
+	// 2. 实现二级目录结构：cacheDir/{hash}/{hash}
+	// 这样可以方便管理每个分片及其相关的元数据
+	return filepath.Join(sm.cacheDir, hash, hash)
 }
 
 // CheckExistence 检查资源是否已完全缓存
@@ -129,11 +133,15 @@ func (sm *StorageManager) RegisterEntry(id string, size int64) {
 }
 
 func (sm *StorageManager) scanCache() {
+	// 使用 Walk 递归扫描多级目录
 	filepath.Walk(sm.cacheDir, func(path string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() {
-			id := filepath.Base(path)
-			// 简单假设 ID 为文件名
-			sm.RegisterEntry(id, info.Size())
+		if err == nil && !info.IsDir() && !strings.HasSuffix(path, ".meta") {
+			filename := filepath.Base(path)
+			// 如果文件名是 64 位哈希值，则尝试还原成 ID
+			if len(filename) == 64 {
+				id := "sha256:" + filename
+				sm.RegisterEntry(id, info.Size())
+			}
 		}
 		return nil
 	})
