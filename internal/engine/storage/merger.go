@@ -112,7 +112,7 @@ func (m *SlidingWindowMerger) StreamTo(ctx context.Context, w io.Writer) error {
 			}
 		}
 		if err == io.EOF {
-			ulog.Infof("流式合并完成，总计输出: %s", ulog.FormatBytes(m.cursor))
+			ulog.Debugf("流式合并完成，总计输出: %s", ulog.FormatBytes(m.cursor))
 			return nil
 		}
 		if err != nil {

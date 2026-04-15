@@ -17,7 +17,7 @@ type MirrorPool struct {
 	mirrors   []string
 	mu        sync.RWMutex
 	lastCheck time.Time
-	config    *HubMirrorConfig
+	config    *MirrorConfig
 }
 
 var (
@@ -27,7 +27,7 @@ var (
 )
 
 // InitMirrorPool 初始化全局镜源池
-func InitMirrorPool(config *HubMirrorConfig) error {
+func InitMirrorPool(config *MirrorConfig) error {
 	var err error
 	poolOnce.Do(func() {
 		GlobalMirrorPool = &MirrorPool{

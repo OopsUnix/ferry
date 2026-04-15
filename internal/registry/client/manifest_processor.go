@@ -98,8 +98,13 @@ func (mp *ManifestProcessor) handleManifestIndex(ctx context.Context, body []byt
 
 	// 如果清单列表不为空，自动下钻到第一个清单以获取层信息（主要用于探测和直接拉取）
 	if len(index.Manifests) > 0 {
-		targetDigest := index.Manifests[0].Digest
-		return mp.ProcessImageRequest(ctx, repo, targetDigest)
+		target := index.Manifests[0]
+		info, err := mp.ProcessImageRequest(ctx, repo, target.Digest)
+		if err == nil && info != nil && target.Platform != nil {
+			info.Platform = target.Platform.OS
+			info.Architecture = target.Platform.Architecture
+		}
+		return info, err
 	}
 
 	return &model.ImageManifestInfo{Repository: repo, Tag: tag}, nil
@@ -156,7 +161,7 @@ func (mp *ManifestProcessor) handleSingleManifest(body []byte, repo, tag string)
 		// %-5s  -> STAT 左对齐，预留 5 位
 		// %7s   -> 数值右对齐，预留 7 位
 		// %-3s  -> 单位左对齐，预留 3 位（确保单位列起始一致）
-		b.WriteString(fmt.Sprintf("%s [%02d] %-5s %7s %-3s %s\n", 
+		b.WriteString(fmt.Sprintf("%s [%02d] %-5s %7s %-3s %s\n",
 			prefix, blob.Index, status, valStr, unitStr, blob.Digest))
 	}
 	ulog.Debug(b.String())
@@ -184,6 +189,11 @@ func (mp *ManifestProcessor) GetUncachedBlobs(manifestInfo *model.ImageManifestI
 		}
 	}
 	return uncachedBlobs
+}
+
+// GetClient 获取内部客户端
+func (mp *ManifestProcessor) GetClient() *Client {
+	return mp.client
 }
 
 // EnsureCacheDir 确保缓存目录存在

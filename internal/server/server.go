@@ -11,8 +11,8 @@ import (
 	ulog "docker-relay-service/internal/utils"
 )
 
-// StartHTTPSWithRedirect 启动 HTTPS 服务，并在同一端口支持 HTTP 重定向
-func StartHTTPSWithRedirect(addr string, handler http.Handler, certFile, keyFile, domain string) error {
+// ServeTLS 启动 HTTPS 服务，并在同一端口支持 HTTP 重定向
+func ServeTLS(addr string, handler http.Handler, certFile, keyFile, domain string) error {
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		return err
@@ -40,8 +40,6 @@ func StartHTTPSWithRedirect(addr string, handler http.Handler, certFile, keyFile
 		TLSConfig: tlsConfig,
 	}
 	go server.Serve(tls.NewListener(tlsListener, tlsConfig))
-
-	ulog.Infof("HTTPS 服务已在 %s 就绪，支持自动重定向", addr)
 
 	// 主循环嗅探协议
 	for {
@@ -73,7 +71,6 @@ func StartHTTPSWithRedirect(addr string, handler http.Handler, certFile, keyFile
 
 // HandleHTTPRedirect 处理 HTTP 重定向到 HTTPS
 func HandleHTTPRedirect(conn net.Conn, domain string) {
-	ulog.Infof("检测到来自 %s 的纯 HTTP 请求，重定向到 HTTPS", conn.RemoteAddr())
 	_, port, _ := net.SplitHostPort(conn.LocalAddr().String())
 	location := fmt.Sprintf("https://%s:%s/", domain, port)
 	if port == "443" {
@@ -121,8 +118,8 @@ func (c *PrefixConn) Read(b []byte) (int, error) {
 	return c.Conn.Read(b)
 }
 
-// ListenAndServe 简单的 http.ListenAndServe 封装
-func ListenAndServe(addr string, handler http.Handler) error {
+// ServeHTTP 简单的 http.ListenAndServe 封装
+func ServeHTTP(addr string, handler http.Handler) error {
 	return http.ListenAndServe(addr, handler)
 }
 
@@ -141,8 +138,8 @@ func LogRequests(next http.Handler) http.Handler {
 		if ip == "" {
 			ip = r.RemoteAddr
 		}
-
-		// 按照您的要求：在接收到请求时立即输出日志
+		
+		// 输出请求日志
 		ulog.Infof("[%s] %s %s", ip, r.Method, path)
 
 		next.ServeHTTP(w, r)

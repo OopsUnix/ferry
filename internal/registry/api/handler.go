@@ -27,7 +27,7 @@ type Handler struct {
 	accConc        int
 	accPart        int64
 	tokenCache     *TokenCache
-	multiMirrorSvc *service.MultiMirrorService
+	dockerSvc *service.DockerService
 	IsHTTPS        bool
 }
 
@@ -41,33 +41,50 @@ func NewHandler(c *client.Client, base string, stats *monitoring.StatsCollector,
 		accPart:    accPart,
 		tokenCache: NewTokenCache(),
 	}
-	h.initMultiMirrorService()
+	h.initDockerService()
 	return h
 }
 
-func (h *Handler) initMultiMirrorService() {
+func (h *Handler) initDockerService() {
 	cfg := config.GetGlobalConfig()
 	var mirrors []string
-	if h.BaseURL != "" {
+	mirrorSet := make(map[string]struct{})
+
+	if config.GlobalMirrorPool != nil {
+		for _, m := range config.GlobalMirrorPool.GetMirrors() {
+			if _, exists := mirrorSet[m]; !exists {
+				mirrors = append(mirrors, m)
+				mirrorSet[m] = struct{}{}
+			}
+		}
+	} else if h.BaseURL != "" {
 		mirrors = append(mirrors, h.BaseURL)
 	}
-	if config.GlobalMirrorPool != nil {
-		mirrors = append(mirrors, config.GlobalMirrorPool.GetMirrors()...)
+
+	// 从 mirror 列表中找到 docker-registry 的特定探测配置
+	mCfg := cfg.GetMirrorConfig("docker-registry")
+	sentinel := "library/alpine:latest"
+	probeDuration := 24
+	if mCfg != nil {
+		sentinel = mCfg.SentinelImage
+		probeDuration = mCfg.InitialProbeDisabledDuration
 	}
 
-	mCfg := &service.MultiMirrorConfig{
+	dCfg := &service.DockerConfig{
 		MirrorURLs:                   mirrors,
-		MaxConnPerMirror:             cfg.HubMirror.MaxConnPerMirror,
-		ChunkSize:                    h.accPart,
+		MaxConnPerMirror:             h.accConc, // 使用 Dispatcher 传入的模块并发
+		ChunkSize:                    h.accPart, // 使用 Dispatcher 传入的分片大小 (<=0 为自适应)
 		CacheDir:                     cfg.Download.Cache.Dir,
-		CacheEnabled:                 true,
+		CacheMaxSizeGB:               cfg.Download.Cache.MaxSizeGB,
+		CacheEnabled:                 cfg.Download.Cache.Enabled,
 		BufferSize:                   1024 * 1024,
-		SentinelImage:                cfg.HubMirror.SentinelImage,
-		InitialProbeDisabledDuration: cfg.HubMirror.InitialProbeDisabledDuration,
+		SentinelImage:                sentinel,
+		InitialProbeDisabledDuration: probeDuration,
+		Engine:                       cfg.Download.Engine,
 	}
-	svc, err := service.NewMultiMirrorService(mCfg)
+	svc, err := service.NewDockerService(dCfg)
 	if err == nil {
-		h.multiMirrorSvc = svc
+		h.dockerSvc = svc
 	}
 }
 
@@ -78,8 +95,8 @@ func (h *Handler) SetupRoutes() *http.ServeMux {
 	return mux
 }
 
-func (h *Handler) GetMultiMirrorService() *service.MultiMirrorService {
-	return h.multiMirrorSvc
+func (h *Handler) GetDockerService() *service.DockerService {
+	return h.dockerSvc
 }
 
 func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
@@ -94,10 +111,10 @@ func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
 		if len(pathParts) >= 2 {
 			repo := pathParts[0]
 			tag := pathParts[1]
-			if h.multiMirrorSvc != nil {
+			if h.dockerSvc != nil {
 				// 异步分析，允许 HEAD 请求快速返回并由中间件记录日志
 				go func(r, t string) {
-					h.multiMirrorSvc.AnalyzeImageInventory(context.Background(), r, t)
+					h.dockerSvc.AnalyzeImageInventory(context.Background(), r, t)
 				}(repo, tag)
 			}
 		}
@@ -109,9 +126,9 @@ func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
 		if idx > 0 {
 			repo := p[:idx]
 			digest := strings.TrimPrefix(p[idx+len("/blobs/"):], "/")
-			if h.accel && r.Header.Get("Range") == "" && h.multiMirrorSvc != nil {
+			if h.accel && r.Header.Get("Range") == "" && h.dockerSvc != nil {
 				req := model.DownloadRequest{Repository: repo, Digest: digest}
-				err := h.multiMirrorSvc.DownloadBlobStreaming(r.Context(), req, w)
+				err := h.dockerSvc.DownloadBlobStreaming(r.Context(), req, w)
 				if err == nil {
 					return
 				}

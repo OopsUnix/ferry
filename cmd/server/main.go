@@ -13,10 +13,10 @@ import (
 
 func main() {
 	// 1. 命令行参数初始化
-	flags := ParseFlags()
+	flags := config.ParseFlags()
 
 	// 2. 运行启动环境检查
-	if err := RunStartupCheck(flags.ConfigPath); err != nil {
+	if err := config.RunStartupCheck(flags.ConfigPath); err != nil {
 		fmt.Printf("启动检查失败: %v\n", err)
 		os.Exit(1)
 	}
@@ -48,11 +48,11 @@ func main() {
 		certPath = filepath.Join(cfg.Server.CertDir, cfg.Server.CertFile)
 		keyPath = filepath.Join(cfg.Server.CertDir, cfg.Server.KeyFile)
 		if err := ulog.ValidateCert(cfg.Server.Domain, certPath, keyPath); err != nil {
-			ulog.Errorf("SSL 证书校验失败: %v", err)
-			os.Exit(1)
+			ulog.Warnf("SSL 证书校验失败 (%v)，将降级为 HTTP 模式运行", err)
+		} else {
+			isHTTPS = true
+			ulog.Infof("SSL 校验成功，将以 HTTPS 模式启动 (域名: %s)", cfg.Server.Domain)
 		}
-		isHTTPS = true
-		ulog.Infof("SSL 校验成功，将以 HTTPS 模式启动 (域名: %s)", cfg.Server.Domain)
 	}
 
 	// 6. 核心调度器初始化
@@ -61,25 +61,27 @@ func main() {
 		ulog.Fatalf("调度器初始化失败: %v", err)
 	}
 
-	if flags.Best {
-		dispatcher.RegistryDispatcher.ProbeMirrors()
-	}
-
 	// 7. 注册路由并启动服务
 	finalHandler := dispatcher.SetupAllRoutes()
-	
-	// 应用请求日志中间件 (已移动到 internal/server)
+
+	// 应用请求日志中间件
 	finalHandler = server.LogRequests(finalHandler)
 
 	if isHTTPS {
-		ulog.Infof("正在启动全协议混合服务 (HTTPS + HTTP 重定向) 于 %s", listenAddr)
-		if err := server.StartHTTPSWithRedirect(listenAddr, finalHandler, certPath, keyPath, cfg.Server.Domain); err != nil {
-			ulog.Fatalf("服务器启动失败: %v", err)
+		ulog.Infof("HTTPS 服务已在 %s 就绪", listenAddr)
+		if flags.Best {
+			go dispatcher.ProbeMirrors()
+		}
+		if err := server.ServeTLS(listenAddr, finalHandler, certPath, keyPath, cfg.Server.Domain); err != nil {
+			ulog.Fatalf("HTTPS 服务启动失败: %v", err)
 		}
 	} else {
-		ulog.Infof("正在启动 HTTP 服务于 %s", listenAddr)
-		if err := server.ListenAndServe(listenAddr, finalHandler); err != nil {
-			ulog.Fatalf("HTTP 服务出错: %v", err)
+		ulog.Infof("HTTP 服务已在 %s 就绪", listenAddr)
+		if flags.Best {
+			go dispatcher.ProbeMirrors()
+		}
+		if err := server.ServeHTTP(listenAddr, finalHandler); err != nil {
+			ulog.Fatalf("HTTP 服务启动失败: %v", err)
 		}
 	}
 }

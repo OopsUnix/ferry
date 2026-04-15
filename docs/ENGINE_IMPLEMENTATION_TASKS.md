@@ -35,5 +35,5 @@
 - [x] 6.3 模拟慢速源/抖动源进行对冲机制验证 (Hedging Test)
 
 ## Phase 7: 模块迁移与集成 (Migration)
-- [ ] 7.1 将 Docker Registry 模块适配至新引擎
-- [ ] 7.2 清理并移除旧版 `layer_downloader.go`
+- [x] 7.1 将 Docker Registry 模块适配至新引擎
+- [x] 7.2 清理并移除旧版 `layer_downloader.go` 和 `stream_merger.go`

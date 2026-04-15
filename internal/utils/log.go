@@ -2,7 +2,9 @@ package utils
 
 import (
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/sirupsen/logrus"
@@ -53,7 +55,26 @@ func InitLoggerWithConfig(config LogConfig) error {
 	}
 	logrus.SetLevel(level)
 	logrus.SetFormatter(NewCustomFormatter())
-	logrus.SetOutput(os.Stdout)
+
+	if config.File != "" {
+		// 确保日志目录存在
+		logDir := filepath.Dir(config.File)
+		if _, err := os.Stat(logDir); os.IsNotExist(err) {
+			os.MkdirAll(logDir, 0755)
+		}
+
+		f, err := os.OpenFile(config.File, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+		if err == nil {
+			// 同时输出到控制台和文件
+			logrus.SetOutput(io.MultiWriter(os.Stdout, f))
+		} else {
+			fmt.Printf("无法打开日志文件 %s: %v, 将仅输出到控制台\n", config.File, err)
+			logrus.SetOutput(os.Stdout)
+		}
+	} else {
+		logrus.SetOutput(os.Stdout)
+	}
+
 	return nil
 }
 

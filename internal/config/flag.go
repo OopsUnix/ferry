@@ -1,13 +1,9 @@
-package main
+package config
 
 import (
 	"flag"
 	"fmt"
 	"os"
-
-	"docker-relay-service/internal/config"
-
-	"gopkg.in/yaml.v3"
 )
 
 // AppFlags 存储解析后的命令行参数
@@ -39,12 +35,13 @@ func ParseFlags() *AppFlags {
 func RunStartupCheck(configPath string) error {
 	if _, err := os.Stat(configPath); os.IsNotExist(err) {
 		fmt.Println("检测到配置文件不存在，正在生成模板...")
-		defaultCfg := config.DefaultConfig()
-		data, err := yaml.Marshal(defaultCfg)
+
+		// 直接写入带注释的模板字符串
+		err := os.WriteFile(configPath, []byte(DefaultConfigTemplate), 0644)
 		if err != nil {
-			return err
+			return fmt.Errorf("[-] 生成配置文件失败: %w", err)
 		}
-		os.WriteFile(configPath, data, 0644)
+
 		os.MkdirAll("./cert", 0755)
 		fmt.Println("已生成 config.yaml 和 cert/ 目录，请配置域名和证书后重启。")
 		os.Exit(0)

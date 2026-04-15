@@ -63,12 +63,14 @@ type BlobInfo struct {
 
 // ImageManifestInfo 镜像Manifest信息结构体
 type ImageManifestInfo struct {
-	Repository string     `json:"repository"` // 仓库名
-	Tag        string     `json:"tag"`        // 标签
-	Digest     string     `json:"digest"`     // Manifest digest
-	Blobs      []BlobInfo `json:"blobs"`      // Blob列表
-	TotalSize  int64      `json:"totalSize"`  // 总大小
-	CachedSize int64      `json:"cachedSize"` // 已缓存大小
+	Repository   string     `json:"repository"`   // 仓库名
+	Tag          string     `json:"tag"`          // 标签
+	Digest       string     `json:"digest"`       // Manifest digest
+	Platform     string     `json:"platform"`     // 平台 (linux)
+	Architecture string     `json:"architecture"` // 架构 (amd64)
+	Blobs        []BlobInfo `json:"blobs"`        // Blob列表
+	TotalSize    int64      `json:"totalSize"`    // 总大小
+	CachedSize   int64      `json:"cachedSize"`   // 已缓存大小
 }
 
 // DownloadRequest 下载请求

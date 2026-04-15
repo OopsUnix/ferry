@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"docker-relay-service/internal/config"
 	"docker-relay-service/internal/engine/provider"
 	"docker-relay-service/internal/engine/scheduler"
 	"docker-relay-service/internal/engine/storage"
@@ -22,15 +23,16 @@ import (
 
 // DefaultEngine 默认下载引擎实现
 type DefaultEngine struct {
-	storageMgr     *storage.StorageManager
-	reputation     *scheduler.ReputationStore
-	maxConcurrency int
-	httpClient     *http.Client
-	mu             sync.Mutex
+	storageMgr *storage.StorageManager
+	reputation *scheduler.ReputationStore
+	config     config.EngineConfig
+	httpClient *http.Client
+	mu         sync.Mutex
 }
 
-func NewDownloadEngine(cacheDir string, maxSizeMB int, maxConcurrency int) (*DefaultEngine, error) {
-	sm, err := storage.NewStorageManager(cacheDir, maxSizeMB)
+// NewDownloadEngine 根据配置初始化下载引擎
+func NewDownloadEngine(cacheDir string, cacheSizeMB int, cfg config.EngineConfig) (*DefaultEngine, error) {
+	sm, err := storage.NewStorageManager(cacheDir, cacheSizeMB)
 	if err != nil {
 		return nil, err
 	}
@@ -38,21 +40,23 @@ func NewDownloadEngine(cacheDir string, maxSizeMB int, maxConcurrency int) (*Def
 	// 初始化持久化信誉库
 	rep, _ := scheduler.NewReputationStore(filepath.Join(cacheDir, "reputation.json"))
 
-	// 初始化 HTTP 客户端 (优化连接池)
-	client := &http.Client{
+	// 初始化传输层客户端 (使用内置的高性能默认值)
+	httpClient := &http.Client{
 		Transport: &http.Transport{
-			MaxIdleConns:        100,
-			MaxIdleConnsPerHost: 20,
+			MaxIdleConns:        200,
+			MaxIdleConnsPerHost: 50,
 			IdleConnTimeout:     90 * time.Second,
+			DisableCompression:  true,
+			ForceAttemptHTTP2:   true,
 		},
-		Timeout: 30 * time.Second,
+		Timeout: 60 * time.Second,
 	}
 
 	return &DefaultEngine{
-		storageMgr:     sm,
-		reputation:     rep,
-		maxConcurrency: maxConcurrency,
-		httpClient:     client,
+		storageMgr: sm,
+		reputation: rep,
+		config:     cfg,
+		httpClient: httpClient,
 	}, nil
 }
 
@@ -86,8 +90,9 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 		return err
 	}
 
-	// 颗粒度 1MB 的位图记录
-	numChunks := int((meta.Size + 1024*1024 - 1) / (1024 * 1024))
+	// 动态计算位图精度 (根据配置的 SliceSizeKB)
+	sliceSize := int64(e.config.SliceSizeKB) * 1024
+	numChunks := int((meta.Size + sliceSize - 1) / sliceSize)
 	bitmap, err := storage.NewBitmap(metaPath, numChunks)
 	if err != nil {
 		return err
@@ -110,7 +115,7 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 			break
 		}
 	}
-	sch.SkipAlreadyCompleted(int64(firstUnfinished) * 1024 * 1024)
+	sch.SkipAlreadyCompleted(int64(firstUnfinished) * sliceSize)
 
 	// 5. 创建流式合并器
 	f, err := os.OpenFile(cachePath, os.O_RDWR, 0644)
@@ -124,7 +129,7 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 
 	// 6. 启动 Worker 池
 	pool := transport.NewWorkerPool(
-		e.maxConcurrency,
+		e.config.MaxConcurrency,
 		e.httpClient,
 		balancer,
 		sch,
@@ -132,8 +137,8 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 		resourceID,
 		f,
 		func(offset int, size int64) {
-			startIdx := offset / (1024 * 1024)
-			endIdx := int(int64(offset)+size-1) / (1024 * 1024)
+			startIdx := offset / int(sliceSize)
+			endIdx := int(int64(offset)+size-1) / int(sliceSize)
 			for i := startIdx; i <= endIdx; i++ {
 				bitmap.MarkCompleted(i)
 			}
@@ -186,7 +191,12 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 func (e *DefaultEngine) GetStats() map[string]interface{} {
 	return map[string]interface{}{
 		"status": "active",
+		"config": e.config,
 	}
+}
+
+func (e *DefaultEngine) GetReputationStore() *scheduler.ReputationStore {
+	return e.reputation
 }
 
 func (e *DefaultEngine) Close() error {

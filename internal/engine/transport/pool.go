@@ -152,8 +152,8 @@ func (p *WorkerPool) monitorHedging(ctx context.Context) {
 		case <-ticker.C:
 			p95 := p.balancer.GetP95Latency()
 			threshold := time.Duration(float64(p95) * 1.5)
-			if threshold < 2*time.Second {
-				threshold = 2 * time.Second
+			if threshold < 5*time.Second {
+				threshold = 5 * time.Second
 			}
 
 			p.mu.Lock()
@@ -168,7 +168,7 @@ func (p *WorkerPool) monitorHedging(ctx context.Context) {
 
 			for _, task := range toHedge {
 				fastest := p.balancer.SelectBestNode()
-				ulog.Infof("🚀 Hedging Triggered: Range [%d-%d] is slow on %s, hedging with %s (P95: %v)", 
+				ulog.Debugf("🚀 Hedging Triggered: Range [%d-%d] is slow on %s, hedging with %s (P95: %v)", 
 					task.Range.Start, task.Range.End, task.MirrorURL, fastest, p95.Truncate(time.Millisecond))
 				
 				// 启动一个临时的对冲 Worker

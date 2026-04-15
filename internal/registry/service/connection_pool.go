@@ -1,204 +1,64 @@
-// connection_pool.go 实现了针对不同镜像源的持久连接池管理，优化了高并发下的 TCP 连接复用。
+// connection_pool.go 负责管理不同镜源的 HTTP 客户端实例，通过优化底层 Transport 实现高效的连接复用。
 
 package service
 
 import (
-	"context"
-	"fmt"
 	"sync"
 	"time"
 
 	"docker-relay-service/internal/registry/client"
-	ulog "docker-relay-service/internal/utils"
 )
 
-// ConnectionPool 单个镜源的连接池
-type ConnectionPool struct {
-	mirrorURL string         // 镜源URL
-	clients   []*client.Client // 预创建的客户端列表
-	available chan *client.Client // 可用连接池
-	inUse     int            // 正在使用的连接数
-	maxConn   int            // 最大连接数
-	mu        sync.Mutex     // 保护并发访问
-	created   time.Time      // 创建时间
-}
-
 // MirrorConnectionPool 镜源连接池管理器
+// 它为每个镜源维护一个高性能的并发安全客户端，利用 http.Transport 原生连接池实现复用。
 type MirrorConnectionPool struct {
-	pools        map[string]*ConnectionPool // 每个镜源的连接池
-	maxPerMirror int                        // 单镜源最大连接数
-	totalMirrors int                        // 镜源总数
-	mu           sync.RWMutex               // 保护并发访问
-	stats        *PoolStats                 // 连接池统计
+	clients      map[string]*client.Client // 镜源 URL -> 优化后的客户端
+	maxPerMirror int                       // 每个镜源的最大并发连接数
+	mu           sync.RWMutex              // 保护 clients 映射
 }
 
-// PoolStats 连接池统计信息
-type PoolStats struct {
-	TotalPools        int                   `json:"totalPools"`        // 总连接池数
-	TotalConnections  int                   `json:"totalConnections"`  // 总连接数
-	ActiveConnections int                   `json:"activeConnections"` // 活跃连接数
-	PoolDetails       map[string]PoolDetail `json:"poolDetails"`       // 各镜源详情
-	mu                sync.RWMutex          // 保护统计数据
-}
-
-// PoolDetail 单个连接池详情
-type PoolDetail struct {
-	MirrorURL            string    `json:"mirrorURL"`            // 镜源URL
-	MaxConnections       int       `json:"maxConnections"`       // 最大连接数
-	ActiveConnections    int       `json:"activeConnections"`    // 活跃连接数
-	AvailableConnections int       `json:"availableConnections"` // 可用连接数
-	CreatedAt            time.Time `json:"createdAt"`            // 创建时间
-}
-
-// NewMirrorConnectionPool 创建镜源连接池管理器
+// NewMirrorConnectionPool 创建镜源连接管理器
 func NewMirrorConnectionPool(mirrors []string, maxConnections int) *MirrorConnectionPool {
-	pools := make(map[string]*ConnectionPool)
-	stats := &PoolStats{
-		TotalPools:       len(mirrors),
-		TotalConnections: len(mirrors) * maxConnections,
-		PoolDetails:      make(map[string]PoolDetail),
+	mcp := &MirrorConnectionPool{
+		clients:      make(map[string]*client.Client),
+		maxPerMirror: maxConnections,
 	}
 
 	for _, mirror := range mirrors {
-		pool := &ConnectionPool{
-			mirrorURL: mirror,
-			clients:   make([]*client.Client, maxConnections),
-			available: make(chan *client.Client, maxConnections),
-			maxConn:   maxConnections,
-			created:   time.Now(),
-		}
-
-		for i := 0; i < maxConnections; i++ {
-			// 使用优化的客户端创建方法
-			c := client.NewOptimized(30*time.Second, maxConnections*2)
-			pool.clients[i] = c
-			pool.available <- c
-		}
-
-		pools[mirror] = pool
-		stats.PoolDetails[mirror] = PoolDetail{
-			MirrorURL:            mirror,
-			MaxConnections:       maxConnections,
-			ActiveConnections:    0,
-			AvailableConnections: maxConnections,
-			CreatedAt:            pool.created,
-		}
+		// 为每个镜源创建一个经过深度优化的并发安全客户端
+		// 内部 Transport 会自动管理该镜源的 TCP 连接池
+		c := client.NewOptimized(30*time.Second, maxConnections*2)
+		mcp.clients[mirror] = c
 	}
 
-	return &MirrorConnectionPool{
-		pools:        pools,
-		maxPerMirror: maxConnections,
-		totalMirrors: len(mirrors),
-		stats:        stats,
-	}
+	return mcp
 }
 
-// GetClient 从指定镜源获取连接
+// GetClient 获取指定镜源的并发安全客户端。
+// 由于 client.Client 是线程安全的，调用方可以直接并行使用，无需手动归还。
 func (mcp *MirrorConnectionPool) GetClient(mirrorURL string) (*client.Client, error) {
 	mcp.mu.RLock()
-	pool, exists := mcp.pools[mirrorURL]
+	c, exists := mcp.clients[mirrorURL]
 	mcp.mu.RUnlock()
 
 	if !exists {
-		return nil, fmt.Errorf("镜源不存在: %s", mirrorURL)
+		// 动态创建（兜底逻辑）
+		mcp.mu.Lock()
+		defer mcp.mu.Unlock()
+		if c, exists = mcp.clients[mirrorURL]; exists {
+			return c, nil
+		}
+		c = client.NewOptimized(30*time.Second, mcp.maxPerMirror*2)
+		mcp.clients[mirrorURL] = c
 	}
 
-	select {
-	case c := <-pool.available:
-		pool.mu.Lock()
-		pool.inUse++
-		pool.mu.Unlock()
-		mcp.updateStats(mirrorURL, 1, -1)
-		return c, nil
-	case <-time.After(5 * time.Second):
-		return nil, fmt.Errorf("获取连接超时: %s", mirrorURL)
-	}
+	return c, nil
 }
 
-// ReturnClient 归还连接到指定镜源
-func (mcp *MirrorConnectionPool) ReturnClient(mirrorURL string, c *client.Client) {
-	mcp.mu.RLock()
-	pool, exists := mcp.pools[mirrorURL]
-	mcp.mu.RUnlock()
-
-	if !exists {
-		return
-	}
-
-	select {
-	case pool.available <- c:
-		pool.mu.Lock()
-		pool.inUse--
-		pool.mu.Unlock()
-		mcp.updateStats(mirrorURL, -1, 1)
-	default:
-		ulog.Warnf("连接池已满，丢弃连接: mirror=%s", mirrorURL)
-	}
-}
-
-func (mcp *MirrorConnectionPool) updateStats(mirrorURL string, activeDelta, availableDelta int) {
-	mcp.stats.mu.Lock()
-	defer mcp.stats.mu.Unlock()
-
-	if detail, exists := mcp.stats.PoolDetails[mirrorURL]; exists {
-		detail.ActiveConnections += activeDelta
-		detail.AvailableConnections += availableDelta
-		mcp.stats.PoolDetails[mirrorURL] = detail
-	}
-	mcp.stats.ActiveConnections += activeDelta
-}
-
-// GetStats 获取连接池统计信息
-func (mcp *MirrorConnectionPool) GetStats() *PoolStats {
-	mcp.stats.mu.RLock()
-	defer mcp.stats.mu.RUnlock()
-
-	statsCopy := &PoolStats{
-		TotalPools:        mcp.stats.TotalPools,
-		TotalConnections:  mcp.stats.TotalConnections,
-		ActiveConnections: mcp.stats.ActiveConnections,
-		PoolDetails:       make(map[string]PoolDetail),
-	}
-
-	for k, v := range mcp.stats.PoolDetails {
-		statsCopy.PoolDetails[k] = v
-	}
-	return statsCopy
-}
-
-// Close 关闭连接池管理器
+// Close 关闭管理器（当前实现中 http.Client 不需要手动关闭，由 GC 回收）
 func (mcp *MirrorConnectionPool) Close() error {
 	mcp.mu.Lock()
 	defer mcp.mu.Unlock()
-
-	for mirrorURL, pool := range mcp.pools {
-		close(pool.available)
-		for len(pool.available) > 0 {
-			<-pool.available
-		}
-		ulog.Debugf("关闭镜源连接池: mirror=%s", mirrorURL)
-	}
-	mcp.pools = make(map[string]*ConnectionPool)
+	mcp.clients = make(map[string]*client.Client)
 	return nil
-}
-
-// GetBlobSize 通过HEAD请求获取blob大小
-func (mcp *MirrorConnectionPool) GetBlobSize(ctx context.Context, mirrorURL, repository, digest string) (int64, error) {
-	c, err := mcp.GetClient(mirrorURL)
-	if err != nil {
-		return 0, err
-	}
-	defer mcp.ReturnClient(mirrorURL, c)
-
-	resp, err := c.HeadBlob(ctx, mirrorURL, repository, digest)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-
-	var size int64
-	if _, err := fmt.Sscanf(resp.Header.Get("Content-Length"), "%d", &size); err != nil {
-		return 0, fmt.Errorf("解析Content-Length失败: %w", err)
-	}
-	return size, nil
 }

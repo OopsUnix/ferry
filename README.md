@@ -119,10 +119,9 @@ docker-relay-service/
 │       ├── main.go          # 启动流程编排
 │       └── flag.go          # 命令行参数与环境预检
 ├── internal/
-│   ├── dispatcher.go        # 核心调度器（一级调度）：统筹全局加速模块与管理模块
-│   ├── registry/            # Docker 镜像加速模块（二级调度）
-│   │   ├── dispatcher.go    # Registry 模块调度：协调 API、Client 和 Service
-│   │   ├── types.go         # 跨包共享的数据结构定义（中立地带）
+│   ├── dispatcher.go        # 核心调度器：统筹全局加速模块、管理模块与路由分发
+│   ├── registry/            # Docker 镜像加速模块
+│   │   ├── types.go         # 跨包共享的数据结构定义
 │   │   ├── api/             # API 接入层：处理 Docker V2 协议与认证路由
 │   │   │   ├── handler.go   # Docker V2 API 处理器
 │   │   │   └── token_cache.go # 认证令牌缓存管理
@@ -130,10 +129,9 @@ docker-relay-service/
 │   │   │   ├── client.go    # 上游交互 HTTP 客户端
 │   │   │   └── manifest_processor.go # 镜像清单解析与缓存检查
 │   │   └── service/         # 核心服务层：实现并发下载与流式合并引擎
-│   │       ├── multi_mirror_service.go # Service 包主入口，提供完整下载服务
-│   │       ├── layer_downloader.go # 分片并发下载逻辑与负载均衡
-│   │       ├── connection_pool.go # 镜源持久连接池管理
-│   │       └── stream_merger.go   # 流式数据合并逻辑
+│   │       ├── docker_service.go # Docker Hub 镜像加速服务入口
+│   │       ├── docker_provider.go # 通用分片引擎的 Docker Registry 适配器
+│   │       └── connection_pool.go # 镜源持久连接池管理
 │   ├── server/              # 基础设施层：负责通讯协议与全局路由
 │   │   ├── server.go        # 网络监听、HTTPS 自动重定向与协议嗅探
 │   │   └── admin_handler.go # 全局监控 UI 与管理 API 处理器

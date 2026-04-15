@@ -79,7 +79,6 @@ func GetGlobalConfig() *Config {
 	defer configMutex.RUnlock()
 	
 	if !initialized {
-		// 如果未初始化，返回默认配置
 		return DefaultConfig()
 	}
 	
@@ -121,24 +120,9 @@ func GetLogFile() string {
 	return GetGlobalConfig().Log.File
 }
 
-// GetChunkSize 获取分片大小（MB）
-func GetChunkSize() int {
-	return GetGlobalConfig().Download.Chunk
-}
-
-// GetChunkSizeInBytes 获取分片大小（字节）
-func GetChunkSizeInBytes() int64 {
-	return GetGlobalConfig().GetChunkSizeInBytes()
-}
-
 // GetCacheDir 获取缓存目录
 func GetCacheDir() string {
 	return GetGlobalConfig().Download.Cache.Dir
-}
-
-// GetCacheMaxSize 获取缓存最大大小（MB）
-func GetCacheMaxSize() int {
-	return GetGlobalConfig().Download.Cache.MaxSize
 }
 
 // GetCacheMaxSizeInBytes 获取缓存最大大小（字节）
@@ -151,19 +135,8 @@ func GetCacheEnabled() bool {
 	return GetGlobalConfig().Download.Cache.Enabled
 }
 
-// GetCacheTTL 获取缓存TTL（秒）
-func GetCacheTTL() int {
-	return GetGlobalConfig().Download.Cache.TTL
-}
-
 // GetServerAddr 获取服务器地址
 func GetServerAddr() string {
-	config := GetGlobalConfig()
-	return fmt.Sprintf("%s:%d", config.Server.Host, config.Server.Port)
-}
-
-// GetAdminAddr 获取管理服务器地址
-func GetAdminAddr() string {
 	config := GetGlobalConfig()
 	return fmt.Sprintf("%s:%d", config.Server.Host, config.Server.Port)
 }
@@ -183,19 +156,9 @@ func GetRetryDelay() int {
 	return GetGlobalConfig().Download.RetryDelay
 }
 
-// GetHubMirrorEnabled 获取镜源是否启用
-func GetHubMirrorEnabled() bool {
-	return GetGlobalConfig().HubMirror.Enabled
-}
-
-// GetMaxConnPerMirror 获取每个镜源的最大连接数
-func GetMaxConnPerMirror() int {
-	return GetGlobalConfig().HubMirror.MaxConnPerMirror
-}
-
-// GetHealthCheckInterval 获取健康检查间隔
-func GetHealthCheckInterval() int {
-	return GetGlobalConfig().HubMirror.HealthCheckInterval
+// GetMirrorConfig 获取指定名称的镜源配置
+func GetMirrorConfig(name string) *MirrorConfig {
+	return GetGlobalConfig().GetMirrorConfig(name)
 }
 
 // SetGlobalConfigForTest 设置全局配置（仅用于测试）

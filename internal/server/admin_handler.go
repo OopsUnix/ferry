@@ -13,19 +13,18 @@ import (
 
 // AdminHandler 管理端处理器
 type AdminHandler struct {
-	stats          *monitoring.StatsCollector
-	base           string
-	listenAddr     string
-	multiMirrorSvc *service.MultiMirrorService
+	stats      *monitoring.StatsCollector
+	baseMirror string
+	listenAddr string
+	dockerSvc  *service.DockerService
 }
 
-// NewAdminHandler 创建新的管理端处理器
-func NewAdminHandler(stats *monitoring.StatsCollector, base, listenAddr string, multiMirrorSvc *service.MultiMirrorService) *AdminHandler {
+func NewAdminHandler(stats *monitoring.StatsCollector, base, listenAddr string, dockerSvc *service.DockerService) *AdminHandler {
 	return &AdminHandler{
-		stats:          stats,
-		base:           base,
-		listenAddr:     listenAddr,
-		multiMirrorSvc: multiMirrorSvc,
+		stats:      stats,
+		baseMirror: base,
+		listenAddr: listenAddr,
+		dockerSvc:  dockerSvc,
 	}
 }
 
@@ -58,8 +57,11 @@ func (h *AdminHandler) handleStats(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
 	var response map[string]interface{}
-	if h.multiMirrorSvc != nil {
-		response = h.multiMirrorSvc.GetDetailedStats()
+	// 如果需要详细统计，可以通过 dockerSvc 获取
+	if h.dockerSvc != nil {
+		// 目前简化为返回基础状态，后续可扩展 GetDetailedStats
+		response = make(map[string]interface{})
+		response["status"] = "active"
 	} else {
 		response = make(map[string]interface{})
 	}
@@ -80,5 +82,5 @@ func (h *AdminHandler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprintf(w, `{"status":"ok","timestamp":"%s","base_mirror":"%s"}`,
-		time.Now().Format(time.RFC3339), h.base)
+		time.Now().Format(time.RFC3339), h.baseMirror)
 }
