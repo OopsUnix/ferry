@@ -5,6 +5,7 @@ package core
 import (
 	"context"
 	"io"
+	"time"
 
 	"docker-relay-service/internal/engine/model"
 	"docker-relay-service/internal/engine/provider"
@@ -17,6 +18,9 @@ type DownloadEngine interface {
 
 	// DownloadAndStream 提交下载任务并以流式方式输出（适配 Docker Proxy 场景）
 	DownloadAndStream(ctx context.Context, rp provider.ResourceProvider, resourceID string, writer io.Writer) error
+
+	// Report 反馈节点实战表现（支持探测结果反馈）
+	Report(rp provider.ResourceProvider, url string, bytes int64, duration time.Duration, success bool)
 
 	// GetStats 获取全局性能统计
 	GetStats() map[string]interface{}

@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"docker-relay-service/internal/config"
-	"docker-relay-service/internal/monitoring"
 	"docker-relay-service/internal/registry/client"
 	"docker-relay-service/internal/registry/model"
 	"docker-relay-service/internal/registry/service"
@@ -22,7 +21,6 @@ import (
 type Handler struct {
 	client         *client.Client
 	BaseURL        string
-	stats          *monitoring.StatsCollector
 	accel          bool
 	accConc        int
 	accPart        int64
@@ -31,11 +29,10 @@ type Handler struct {
 	IsHTTPS        bool
 }
 
-func NewHandler(c *client.Client, base string, stats *monitoring.StatsCollector, accel bool, accConc int, accPart int64) *Handler {
+func NewHandler(c *client.Client, base string, accel bool, accConc int, accPart int64) *Handler {
 	h := &Handler{
 		client:     c,
 		BaseURL:    base,
-		stats:      stats,
 		accel:      accel,
 		accConc:    accConc,
 		accPart:    accPart,

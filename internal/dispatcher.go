@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"docker-relay-service/internal/config"
-	"docker-relay-service/internal/monitoring"
 	"docker-relay-service/internal/registry/api"
 	"docker-relay-service/internal/registry/client"
 	"docker-relay-service/internal/server"
@@ -15,7 +14,6 @@ import (
 // CoreDispatcher 核心调度器，用于统筹全局服务
 type CoreDispatcher struct {
 	Cfg             *config.Config
-	Stats           *monitoring.StatsCollector
 	RegistryHandler *api.Handler
 	AdminHandler    *server.AdminHandler
 }
@@ -24,7 +22,6 @@ type CoreDispatcher struct {
 func NewCoreDispatcher(cfg *config.Config) *CoreDispatcher {
 	return &CoreDispatcher{
 		Cfg:   cfg,
-		Stats: monitoring.NewStatsCollector(),
 	}
 }
 
@@ -64,7 +61,6 @@ func (c *CoreDispatcher) Init(mirrorsPath string, accelerate bool, isHTTPS bool,
 	c.RegistryHandler = api.NewHandler(
 		regClient,
 		mirrors[0], // 第一个作为主 BaseURL
-		c.Stats,
 		effectiveAccelerate,
 		modConcurrency,
 		modChunkSize,
@@ -73,7 +69,6 @@ func (c *CoreDispatcher) Init(mirrorsPath string, accelerate bool, isHTTPS bool,
 
 	// 5. 初始化全局管理模块 Admin
 	c.AdminHandler = server.NewAdminHandler(
-		c.Stats,
 		mirrors[0],
 		listenAddr,
 		c.RegistryHandler.GetDockerService(),

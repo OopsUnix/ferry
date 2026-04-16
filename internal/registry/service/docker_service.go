@@ -82,8 +82,17 @@ func (ds *DockerService) getDownloadMode() string {
 	if ds.config.ChunkSize > 0 {
 		return fmt.Sprintf("固定分片 %s", ulog.FormatBytes(ds.config.ChunkSize))
 	}
-	return "自适应分片"
+	return "智能自适应分片"
 }
+
+// GetEngineStats 获取底层下载引擎的统计信息
+func (ds *DockerService) GetEngineStats() map[string]interface{} {
+	if ds.engine != nil {
+		return ds.engine.GetStats()
+	}
+	return nil
+}
+
 
 // AnalyzeImageInventory 触发清单分析
 func (ds *DockerService) AnalyzeImageInventory(ctx context.Context, repository, tag string) {
@@ -146,16 +155,7 @@ func (ds *DockerService) InitialProbe(ctx context.Context) {
 	results := make([]*probeResult, len(mirrors))
 	var successCount, limitedCount, failCount int32
 	totalCount := int32(len(mirrors))
-
-	// 获取引擎底层的信誉库以注入探测结果
-	engineImpl, ok := ds.engine.(*core.DefaultEngine)
-	var reputationStore interface {
-		Report(string, int64, time.Duration, bool)
-	}
-	if ok {
-		// GetReputationStore() 返回 *scheduler.ReputationStore，它实现了该接口
-		reputationStore = engineImpl.GetReputationStore()
-	}
+	dp := ds.GetResourceProvider(repo)
 
 	for i, m := range mirrors {
 		wg.Add(1)
@@ -205,9 +205,9 @@ func (ds *DockerService) InitialProbe(ctx context.Context) {
 				res.status = "+"
 				atomic.AddInt32(&successCount, 1)
 
-				// 将实战探测结果反馈给引擎画像
-				if reputationStore != nil {
-					reputationStore.Report(mirror, probeSize, res.duration, true)
+				// 通过引擎接口报告探测结果，引擎会自动通过 dp.GetModule() 注入标签
+				if ds.engine != nil {
+					ds.engine.Report(dp, mirror, probeSize, res.duration, true)
 				}
 			} else {
 				res.err = err

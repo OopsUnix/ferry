@@ -30,6 +30,11 @@ func NewDockerResourceProvider(c *client.Client, cp *MirrorConnectionPool, mirro
 	}
 }
 
+// GetModule 返回模块名称
+func (p *DockerResourceProvider) GetModule() string {
+	return "docker"
+}
+
 // GetMetadata 获取 Blob 元数据
 func (p *DockerResourceProvider) GetMetadata(ctx context.Context, digest string) (*model.ResourceMetadata, error) {
 	// 尝试从镜源获取 Blob 大小

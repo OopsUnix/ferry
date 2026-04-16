@@ -36,6 +36,7 @@ type WorkerPool struct {
 	resourceID     string
 	destFile       *os.File
 	onChunkDone    func(index int, size int64)
+	onWorkerCount  func(delta int32)
 
 	// 状态管理
 	mu          sync.Mutex
@@ -54,6 +55,7 @@ func NewWorkerPool(
 	resID string,
 	file *os.File,
 	cb func(int, int64),
+	onWorkerCount func(int32),
 ) *WorkerPool {
 	return &WorkerPool{
 		maxConcurrency: maxConcurrency,
@@ -64,6 +66,7 @@ func NewWorkerPool(
 		resourceID:     resID,
 		destFile:       file,
 		onChunkDone:    cb,
+		onWorkerCount:  onWorkerCount,
 		activeTasks:    make(map[int64]*ActiveTask),
 		completed:      make(map[int64]bool),
 		rangeLocks:     make(map[int64]*sync.Mutex),
@@ -103,6 +106,10 @@ func (p *WorkerPool) Start(ctx context.Context) error {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
+			if p.onWorkerCount != nil {
+				p.onWorkerCount(1)
+				defer p.onWorkerCount(-1)
+			}
 			worker := NewDownloadWorker(workerID, p.client, p.provider, p.resourceID, p.destFile)
 
 			for {
@@ -204,6 +211,10 @@ func (p *WorkerPool) monitorHedging(ctx context.Context) {
 					task.Range.Start, task.Range.End, task.MirrorURL, fastest, p95.Truncate(time.Millisecond))
 				
 				go func(t *ActiveTask, node string) {
+					if p.onWorkerCount != nil {
+						p.onWorkerCount(1)
+						defer p.onWorkerCount(-1)
+					}
 					worker := NewDownloadWorker(-1, p.client, p.provider, p.resourceID, p.destFile)
 					_ = p.executeWithRetry(ctx, worker, node, t.Range)
 				}(task, fastest)

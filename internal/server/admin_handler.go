@@ -7,21 +7,18 @@ import (
 	"time"
 
 	"docker-relay-service/frontend"
-	"docker-relay-service/internal/monitoring"
 	"docker-relay-service/internal/registry/service"
 )
 
 // AdminHandler 管理端处理器
 type AdminHandler struct {
-	stats      *monitoring.StatsCollector
 	baseMirror string
 	listenAddr string
 	dockerSvc  *service.DockerService
 }
 
-func NewAdminHandler(stats *monitoring.StatsCollector, base, listenAddr string, dockerSvc *service.DockerService) *AdminHandler {
+func NewAdminHandler(base, listenAddr string, dockerSvc *service.DockerService) *AdminHandler {
 	return &AdminHandler{
-		stats:      stats,
 		baseMirror: base,
 		listenAddr: listenAddr,
 		dockerSvc:  dockerSvc,
@@ -56,20 +53,33 @@ func (h *AdminHandler) handleRoot(w http.ResponseWriter, r *http.Request) {
 func (h *AdminHandler) handleStats(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
-	var response map[string]interface{}
-	// 如果需要详细统计，可以通过 dockerSvc 获取
+	response := make(map[string]interface{})
+
+	// 1. 注入通用并发下载引擎的详细统计
 	if h.dockerSvc != nil {
-		// 目前简化为返回基础状态，后续可扩展 GetDetailedStats
-		response = make(map[string]interface{})
-		response["status"] = "active"
-	} else {
-		response = make(map[string]interface{})
+		engineStats := h.dockerSvc.GetEngineStats()
+		if engineStats != nil {
+			// 提取模块信息
+			if modules, ok := engineStats["modules"]; ok {
+				response["modules"] = modules
+			}
+
+			// 提取并平铺全局统计指标
+			if total, ok := engineStats["total"].(map[string]interface{}); ok {
+				response["active_workers"] = total["active_workers"]
+				response["current_speed"] = total["current_speed"]
+				response["total_bytes"] = total["total_bytes"]
+				response["global_current_speed"] = total["global_current_speed"]
+				response["global_total_bytes"] = total["global_total_bytes"]
+			}
+		}
 	}
 
+	// 2. 补全基础字段
 	response["timestamp"] = time.Now().Format(time.RFC3339)
 
 	// 序列化为JSON
-	jsonData, err := json.Marshal(response)
+	jsonData, err := json.MarshalIndent(response, "", "  ")
 	if err != nil {
 		http.Error(w, "Failed to generate stats JSON", http.StatusInternalServerError)
 		return

@@ -7,12 +7,14 @@ import (
 	"math"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // NodeReputation 节点长期信誉记录
 type NodeReputation struct {
 	URL              string    `json:"url"`
+	Module           string    `json:"module,omitempty"` // 所属模块 (如 docker, github)
 	FirstSeen        time.Time `json:"first_seen"`
 	LastSuccess      time.Time `json:"last_success"`
 	TotalBytes       int64     `json:"total_bytes"`
@@ -21,6 +23,10 @@ type NodeReputation struct {
 	ConsecutiveFails int       `json:"consecutive_fails"` // 连续失败次数
 	BackoffUntil     time.Time `json:"backoff_until"`     // 冷却期结束时间
 	AvgSpeed         float64   `json:"avg_speed"`
+
+	// 实时采样字段 (不参与持久化)
+	recentBytes   atomic.Int64
+	realtimeSpeed atomic.Int64
 }
 
 // ReputationStore 信誉库管理器
@@ -54,15 +60,30 @@ func NewReputationStore(path string) (*ReputationStore, error) {
 	return s, nil
 }
 
-// Report 报告节点表现 (增加错误分类支持)
-func (s *ReputationStore) Report(url string, bytes int64, duration time.Duration, success bool) {
+// Report 报告节点表现 (增加错误分类与模块归属支持)
+func (s *ReputationStore) Report(module string, url string, bytes int64, duration time.Duration, success bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	n, ok := s.nodes[url]
 	if !ok {
-		n = &NodeReputation{URL: url, FirstSeen: time.Now(), LastSuccess: time.Now().Add(-1 * time.Hour)}
+		n = &NodeReputation{
+			URL:         url,
+			Module:      module,
+			FirstSeen:   time.Now(),
+			LastSuccess: time.Now().Add(-1 * time.Hour),
+		}
 		s.nodes[url] = n
+	}
+
+	// 记录实时下载量
+	if success && bytes > 0 {
+		n.recentBytes.Add(bytes)
+	}
+
+	// 如果模块信息为空且传入了有效模块，则补全
+	if n.Module == "" && module != "" {
+		n.Module = module
 	}
 
 	if success {
@@ -94,6 +115,26 @@ func (s *ReputationStore) Report(url string, bytes int64, duration time.Duration
 	}
 
 	s.dirty = true
+}
+
+// SampleNodes 遍历所有节点进行速率采样 (由引擎主循环每秒调用)
+func (s *ReputationStore) SampleNodes() {
+	s.mu.RLock()
+	nodes := make([]*NodeReputation, 0, len(s.nodes))
+	for _, n := range s.nodes {
+		nodes = append(nodes, n)
+	}
+	s.mu.RUnlock()
+
+	for _, n := range nodes {
+		// 获取本周期增量并清零
+		delta := n.recentBytes.Swap(0)
+		
+		// 平滑计算实时速率 (EWMA)
+		oldSpeed := n.realtimeSpeed.Load()
+		newSpeed := int64(float64(oldSpeed)*0.3 + float64(delta)*0.7)
+		n.realtimeSpeed.Store(newSpeed)
+	}
 }
 
 // GetInitialAlphaBeta 获取调度先验值 (整合冷却时间惩罚)
@@ -157,4 +198,53 @@ func (s *ReputationStore) saveIfDirty() {
 func (s *ReputationStore) Close() error {
 	close(s.closeChan)
 	return nil
+}
+
+// GetDetailedStats 获取按模块分组的详细统计信息
+func (s *ReputationStore) GetDetailedStats() map[string][]map[string]interface{} {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	result := make(map[string][]map[string]interface{})
+	now := time.Now()
+
+	for _, n := range s.nodes {
+		module := n.Module
+		if module == "" {
+			module = "unknown"
+		}
+
+		// 计算状态
+		status := "available"
+		if now.Before(n.BackoffUntil) {
+			status = "limited"
+		} else if n.ConsecutiveFails >= 3 {
+			status = "error"
+		}
+
+		// 计算可用率 (简单版)
+		availability := 1.0
+		total := n.TotalSuccess + n.TotalFail
+		if total > 0 {
+			availability = float64(n.TotalSuccess) / float64(total)
+		}
+
+		// 计算当前权重先验 (alpha/beta)
+		alpha, beta := s.GetInitialAlphaBeta(n.URL)
+
+		nodeStats := map[string]interface{}{
+			"url":           n.URL,
+			"status":        status,
+			"current_speed": float64(n.realtimeSpeed.Load()),
+			"total_bytes":   n.TotalBytes,
+			"availability":  availability,
+			"weight":        alpha / (alpha + beta),
+			"success_count": n.TotalSuccess,
+			"fail_count":    n.TotalFail,
+		}
+
+		result[module] = append(result[module], nodeStats)
+	}
+
+	return result
 }

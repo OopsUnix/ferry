@@ -12,6 +12,9 @@ import (
 // ResourceProvider 资源提供者接口
 // 业务模块（如 Docker, GitHub, HuggingFace）需实现该接口。
 type ResourceProvider interface {
+	// GetModule 获取模块名称 (如 docker, github)
+	GetModule() string
+
 	// GetMetadata 获取资源的元数据
 	GetMetadata(ctx context.Context, id string) (*model.ResourceMetadata, error)
 

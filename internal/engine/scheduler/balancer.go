@@ -21,13 +21,14 @@ type betaParams struct {
 // WeightBalancer 增强型画像负载均衡器
 type WeightBalancer struct {
 	mu          sync.RWMutex
+	module      string
 	performance map[string]*model.NodePerformance
 	stats       map[string]*betaParams
 	latencies   []time.Duration
 	reputation  *ReputationStore
 }
 
-func NewWeightBalancer(nodes []string, rep *ReputationStore) *WeightBalancer {
+func NewWeightBalancer(module string, nodes []string, rep *ReputationStore) *WeightBalancer {
 	perf := make(map[string]*model.NodePerformance)
 	stats := make(map[string]*betaParams)
 	
@@ -43,6 +44,7 @@ func NewWeightBalancer(nodes []string, rep *ReputationStore) *WeightBalancer {
 	}
 
 	return &WeightBalancer{
+		module:      module,
 		performance: perf,
 		stats:       stats,
 		latencies:   make([]time.Duration, 0, 1000),
@@ -62,7 +64,7 @@ func (wb *WeightBalancer) UpdateStats(url string, duration time.Duration, size i
 
 	// 报告给持久化信誉库
 	if wb.reputation != nil {
-		wb.reputation.Report(url, size, duration, success)
+		wb.reputation.Report(wb.module, url, size, duration, success)
 	}
 
 	p.TotalRequests++

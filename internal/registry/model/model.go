@@ -27,10 +27,15 @@ type Index struct {
 }
 
 type Manifest struct {
-	SchemaVersion int        `json:"schemaVersion,omitempty"`
-	MediaType     string     `json:"mediaType,omitempty"`
-	Config        Descriptor `json:"config,omitempty"`
-	Layers        []Descriptor `json:"layers,omitempty"`
+	SchemaVersion int          `json:"schemaVersion,omitempty"`
+	MediaType     string       `json:"mediaType,omitempty"`
+	Config        Descriptor   `json:"config,omitempty"`
+	Layers        []Descriptor `json:"layers,omitempty"`   // Schema 2 / OCI
+	FSLayers      []FSLayer    `json:"fsLayers,omitempty"` // Schema 1
+}
+
+type FSLayer struct {
+	BlobSum string `json:"blobSum,omitempty"`
 }
 
 // DecodeIndex 解码JSON数据为Index结构体
@@ -42,12 +47,23 @@ func DecodeIndex(b []byte) (*Index, error) {
 	return &idx, nil
 }
 
-// DecodeManifest 解码JSON数据为Manifest结构体
+// DecodeManifest 解码JSON数据为Manifest结构体，并自动处理 Schema 1 到 Schema 2 的平滑转换
 func DecodeManifest(b []byte) (*Manifest, error) {
 	var m Manifest
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, err
 	}
+
+	// 兼容性处理：如果 Layers 为空但 FSLayers 有值（Schema 1），则进行转换
+	if len(m.Layers) == 0 && len(m.FSLayers) > 0 {
+		m.Layers = make([]Descriptor, len(m.FSLayers))
+		for i, fs := range m.FSLayers {
+			m.Layers[i] = Descriptor{
+				Digest: fs.BlobSum,
+			}
+		}
+	}
+
 	return &m, nil
 }
 
