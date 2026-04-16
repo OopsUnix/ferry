@@ -52,7 +52,7 @@ func NewWeightBalancer(module string, nodes []string, rep *ReputationStore) *Wei
 	}
 }
 
-func (wb *WeightBalancer) UpdateStats(url string, duration time.Duration, size int64, success bool) {
+func (wb *WeightBalancer) UpdateStats(url string, duration time.Duration, size int64, success bool, reason string) {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
 
@@ -64,7 +64,7 @@ func (wb *WeightBalancer) UpdateStats(url string, duration time.Duration, size i
 
 	// 报告给持久化信誉库
 	if wb.reputation != nil {
-		wb.reputation.Report(wb.module, url, size, duration, success)
+		wb.reputation.ReportWithReason(wb.module, url, size, duration, success, reason)
 	}
 
 	p.TotalRequests++
@@ -103,8 +103,12 @@ func (wb *WeightBalancer) UpdateStats(url string, duration time.Duration, size i
 		}
 	}
 }
-
 func (wb *WeightBalancer) SelectBestNode() string {
+	return wb.SelectNodeForTask(0) // 默认不限制能力
+}
+
+// SelectNodeForTask 根据任务大小选择最合适的节点，具备能力感知过滤
+func (wb *WeightBalancer) SelectNodeForTask(totalSize int64) string {
 	wb.mu.RLock()
 	defer wb.mu.RUnlock()
 
@@ -112,26 +116,32 @@ func (wb *WeightBalancer) SelectBestNode() string {
 	var bestNode string
 	maxSample := -1.0
 
-	// 统一获取最新的信誉先验（含冷却状态）
 	for url, p := range wb.performance {
-		// 1. 内存级硬隔离 (10分钟禁用)
+		// 1. 基础状态过滤 (硬隔离)
 		if !p.DisabledUntil.IsZero() && now.Before(p.DisabledUntil) {
 			continue
 		}
 
-		// 2. 检查持久化信誉库中的冷却状态
+		// 2. 长期信誉与能力画像过滤
 		if wb.reputation != nil {
 			alpha, beta := wb.reputation.GetInitialAlphaBeta(url)
-			// 如果 beta 远大于 alpha (由冷却机制引起)，则极大降低其选中概率
-			// 甚至可以在冷却期内直接跳过，给其他节点机会
+
+			// 获取节点增强画像 (通过 SelectBestNode 内部读取 reputation 缓存)
+			// 注意：这里为了效率，我们假设 reputation 已经维护好了内存 map
+			// 我们需要从 reputation 获取 supports_range 和 max_full_file_size
+
+			// 我们直接调用 reputation 的辅助方法来判断
+			if !wb.reputation.CanHandleTask(url, totalSize) {
+				continue
+			}
+
+			// 冷却期重度惩罚
 			if beta > alpha*2.0 && beta > 50 {
 				continue 
 			}
 		}
 
 		s := wb.stats[url]
-		// Thompson 采样：从 Beta(alpha, beta) 分布中采样
-		// 简化版实现：利用随机扰动模拟探索
 		expectation := s.alpha / (s.alpha + s.beta)
 		exploration := rand.Float64() * (1.0 / (s.alpha + 0.1))
 		sample := expectation + exploration
@@ -142,7 +152,7 @@ func (wb *WeightBalancer) SelectBestNode() string {
 		}
 	}
 
-	// 兜底策略：如果所有节点都在冷却或异常，随机选一个非完全禁用的
+	// 兜底策略
 	if bestNode == "" {
 		for url := range wb.performance {
 			return url
@@ -150,7 +160,6 @@ func (wb *WeightBalancer) SelectBestNode() string {
 	}
 	return bestNode
 }
-
 func (wb *WeightBalancer) GetP95Latency() time.Duration {
 	wb.mu.RLock()
 	defer wb.mu.RUnlock()

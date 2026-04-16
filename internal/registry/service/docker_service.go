@@ -15,6 +15,7 @@ import (
 
 	"docker-relay-service/internal/config"
 	"docker-relay-service/internal/engine/core"
+	"docker-relay-service/internal/engine/scheduler"
 	"docker-relay-service/internal/registry/client"
 	"docker-relay-service/internal/registry/model"
 	ulog "docker-relay-service/internal/utils"
@@ -180,38 +181,69 @@ func (ds *DockerService) InitialProbe(ctx context.Context) {
 
 			// 使用标准化客户端执行 Range 请求
 			resp, err := c.GetBlobRange(ctx, mirror, repo, probeBlob.Digest, 0, probeSize-1)
-			if err != nil {
-				res.err = err
-				atomic.AddInt32(&failCount, 1)
-				return
-			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusPartialContent {
-				if resp.StatusCode == http.StatusOK {
+			
+			// 能力判定与归因
+			if err == nil {
+				defer resp.Body.Close()
+				
+				if resp.StatusCode == http.StatusPartialContent {
+					// 1. 标准分片支持
+					n, err := io.CopyN(io.Discard, resp.Body, probeSize)
+					res.duration = time.Since(start)
+					if err == nil && n == probeSize {
+						res.status = "+"
+						atomic.AddInt32(&successCount, 1)
+						if ds.engine != nil {
+							ds.engine.ReportWithReason(dp, mirror, probeSize, res.duration, true, scheduler.ReasonNone)
+						}
+					}
+				} else if resp.StatusCode == http.StatusOK {
+					// 2. 仅支持全量 (强制返回 200 OK)
 					res.status = "#"
 					atomic.AddInt32(&limitedCount, 1)
+					if ds.engine != nil {
+						ds.engine.ReportWithReason(dp, mirror, 0, time.Since(start), true, scheduler.ReasonRangeUnsupported)
+					}
+				} else if resp.StatusCode == http.StatusBadRequest {
+					// 3. 不支持 Range 头 (返回 400)
+					res.status = "#"
+					res.err = fmt.Errorf("Range Unsupported")
+					atomic.AddInt32(&limitedCount, 1)
+					if ds.engine != nil {
+						ds.engine.ReportWithReason(dp, mirror, 0, time.Since(start), true, scheduler.ReasonRangeUnsupported)
+					}
+				} else if resp.StatusCode == http.StatusTooManyRequests {
+					// 4. 限流
+					res.status = "-"
+					res.err = fmt.Errorf("Rate Limited")
+					atomic.AddInt32(&failCount, 1)
+					if ds.engine != nil {
+						ds.engine.ReportWithReason(dp, mirror, 0, time.Since(start), false, scheduler.ReasonRateLimit)
+					}
+				} else if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+					// 5. 认证/权限失败
+					res.status = "-"
+					res.err = fmt.Errorf("Auth Failed (%d)", resp.StatusCode)
+					atomic.AddInt32(&failCount, 1)
+					if ds.engine != nil {
+						ds.engine.ReportWithReason(dp, mirror, 0, time.Since(start), false, scheduler.ReasonAuthDenied)
+					}
 				} else {
+					// 其他 HTTP 错误
 					res.err = fmt.Errorf("HTTP %d", resp.StatusCode)
 					atomic.AddInt32(&failCount, 1)
-				}
-				return
-			}
-
-			n, err := io.CopyN(io.Discard, resp.Body, probeSize)
-			res.duration = time.Since(start)
-
-			if err == nil && n == probeSize {
-				res.status = "+"
-				atomic.AddInt32(&successCount, 1)
-
-				// 通过引擎接口报告探测结果，引擎会自动通过 dp.GetModule() 注入标签
-				if ds.engine != nil {
-					ds.engine.Report(dp, mirror, probeSize, res.duration, true)
+					if ds.engine != nil {
+						ds.engine.Report(dp, mirror, 0, time.Since(start), false)
+					}
 				}
 			} else {
+				// 网络级错误 (Timeout, DNS, EOF)
 				res.err = err
 				atomic.AddInt32(&failCount, 1)
+				if ds.engine != nil {
+					// 将网络连接问题归因为超时
+					ds.engine.ReportWithReason(dp, mirror, 0, time.Since(start), false, scheduler.ReasonTimeout)
+				}
 			}
 		}(i, m)
 	}

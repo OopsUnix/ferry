@@ -22,6 +22,9 @@ type DownloadEngine interface {
 	// Report 反馈节点实战表现（支持探测结果反馈）
 	Report(rp provider.ResourceProvider, url string, bytes int64, duration time.Duration, success bool)
 
+	// ReportWithReason 反馈节点表现并携带归因原因
+	ReportWithReason(rp provider.ResourceProvider, url string, bytes int64, duration time.Duration, success bool, reason string)
+
 	// GetStats 获取全局性能统计
 	GetStats() map[string]interface{}
 

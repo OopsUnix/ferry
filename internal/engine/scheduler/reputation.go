@@ -9,6 +9,16 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"docker-relay-service/internal/config"
+)
+
+const (
+	ReasonNone             = ""
+	ReasonRangeUnsupported = "ERR_RANGE_UNSUPPORTED"
+	ReasonRateLimit        = "ERR_RATE_LIMIT"
+	ReasonAuthDenied       = "ERR_AUTH_DENIED"
+	ReasonTimeout          = "ERR_TIMEOUT"
 )
 
 // NodeReputation 节点长期信誉记录
@@ -24,6 +34,11 @@ type NodeReputation struct {
 	BackoffUntil     time.Time `json:"backoff_until"`     // 冷却期结束时间
 	AvgSpeed         float64   `json:"avg_speed"`
 
+	// 增强画像字段
+	SupportsRange   bool   `json:"supports_range"`     // 是否支持 Range 请求
+	Reason          string `json:"reason"`             // 节点受限/错误原因
+	MaxFullFileSize int64  `json:"max_full_file_size"` // 允许的全量下载最大阈值 (字节)
+
 	// 实时采样字段 (不参与持久化)
 	recentBytes   atomic.Int64
 	realtimeSpeed atomic.Int64
@@ -37,19 +52,20 @@ type ReputationStore struct {
 	dirty     bool
 	lastSave  time.Time
 	closeChan chan struct{}
+	policy    config.ReputationPolicy
 }
 
-func NewReputationStore(path string) (*ReputationStore, error) {
+func NewReputationStore(path string, policy config.ReputationPolicy) (*ReputationStore, error) {
 	s := &ReputationStore{
 		path:      path,
 		nodes:     make(map[string]*NodeReputation),
 		closeChan: make(chan struct{}),
+		policy:    policy,
 	}
 
 	// 加载现有数据
 	if data, err := os.ReadFile(path); err == nil {
-		if err := json.Unmarshal(data, &s.nodes); err != nil {
-			// 如果 JSON 损坏，初始化空映射
+		if err := json.Unmarshal(data, &s.nodes); err == nil {
 			s.nodes = make(map[string]*NodeReputation)
 		}
 	}
@@ -60,18 +76,25 @@ func NewReputationStore(path string) (*ReputationStore, error) {
 	return s, nil
 }
 
-// Report 报告节点表现 (增加错误分类与模块归属支持)
+// Report 报告节点表现 (兼容旧接口)
 func (s *ReputationStore) Report(module string, url string, bytes int64, duration time.Duration, success bool) {
+	s.ReportWithReason(module, url, bytes, duration, success, ReasonNone)
+}
+
+// ReportWithReason 报告节点表现并携带归因原因
+func (s *ReputationStore) ReportWithReason(module string, url string, bytes int64, duration time.Duration, success bool, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	n, ok := s.nodes[url]
 	if !ok {
 		n = &NodeReputation{
-			URL:         url,
-			Module:      module,
-			FirstSeen:   time.Now(),
-			LastSuccess: time.Now().Add(-1 * time.Hour),
+			URL:             url,
+			Module:          module,
+			FirstSeen:       time.Now(),
+			LastSuccess:     time.Now().Add(-1 * time.Hour),
+			SupportsRange:   true,
+			MaxFullFileSize: s.policy.DefaultMaxFullSize,
 		}
 		s.nodes[url] = n
 	}
@@ -81,7 +104,14 @@ func (s *ReputationStore) Report(module string, url string, bytes int64, duratio
 		n.recentBytes.Add(bytes)
 	}
 
-	// 如果模块信息为空且传入了有效模块，则补全
+	// 更新归因原因
+	if reason != ReasonNone {
+		n.Reason = reason
+		if reason == ReasonRangeUnsupported {
+			n.SupportsRange = false
+		}
+	}
+
 	if n.Module == "" && module != "" {
 		n.Module = module
 	}
@@ -91,33 +121,57 @@ func (s *ReputationStore) Report(module string, url string, bytes int64, duratio
 		n.TotalSuccess++
 		n.TotalBytes += bytes
 		n.ConsecutiveFails = 0
-		n.BackoffUntil = time.Time{} // 成功后清除冷却
-		
+		n.BackoffUntil = time.Time{}
+
+		if n.Reason != ReasonRangeUnsupported {
+			n.Reason = ReasonNone
+		}
+
 		if duration.Seconds() > 0 {
 			speed := float64(bytes) / duration.Seconds()
+			smooth := s.policy.EWMASmoothFactor
 			if n.AvgSpeed == 0 {
 				n.AvgSpeed = speed
 			} else {
-				// 指数加权移动平均 (EWMA)
-				n.AvgSpeed = n.AvgSpeed*0.7 + speed*0.3
+				n.AvgSpeed = n.AvgSpeed*smooth + speed*(1.0-smooth)
+			}
+
+			// 动态阈值自适应
+			if !n.SupportsRange && n.AvgSpeed > 500*1024 {
+				if n.MaxFullFileSize < s.policy.MaxFullSizeLimit {
+					n.MaxFullFileSize += 512 * 1024
+				}
 			}
 		}
 	} else {
 		n.TotalFail++
 		n.ConsecutiveFails++
-		
-		// 实施指数退避机制 (针对高频失败或限流)
-		// 基础 5s，随连续失败次数指数级增长 (2, 4, 8, 16...)
-		backoffSec := int64(math.Pow(2, float64(n.ConsecutiveFails))) + 3
-		if backoffSec > 300 { backoffSec = 300 } // 最大冷却 5 分钟
-		
+
+		multiplier := 1.0
+		if n.Reason == ReasonRangeUnsupported {
+			multiplier = 0.2
+		}
+
+		// 实施指数退避机制 (以 InitialBackoff 为基准)
+		// 公式: InitialBackoff * (Base ^ (Fails-1)) * Multiplier
+		backoffSec := int64(s.policy.InitialBackoff.Seconds() * 
+			math.Pow(s.policy.BackoffBase, float64(n.ConsecutiveFails-1)) * multiplier)
+
+		if backoffSec > int64(s.policy.MaxBackoff.Seconds()) { 
+			backoffSec = int64(s.policy.MaxBackoff.Seconds()) 
+		} 
+
 		n.BackoffUntil = time.Now().Add(time.Duration(backoffSec) * time.Second)
+		// 阈值惩罚
+		if !n.SupportsRange && n.MaxFullFileSize > s.policy.DefaultMaxFullSize {
+			n.MaxFullFileSize -= 1024 * 1024
+		}
 	}
 
 	s.dirty = true
 }
 
-// SampleNodes 遍历所有节点进行速率采样 (由引擎主循环每秒调用)
+// SampleNodes 遍历所有节点进行速率采样
 func (s *ReputationStore) SampleNodes() {
 	s.mu.RLock()
 	nodes := make([]*NodeReputation, 0, len(s.nodes))
@@ -127,17 +181,39 @@ func (s *ReputationStore) SampleNodes() {
 	s.mu.RUnlock()
 
 	for _, n := range nodes {
-		// 获取本周期增量并清零
 		delta := n.recentBytes.Swap(0)
-		
-		// 平滑计算实时速率 (EWMA)
 		oldSpeed := n.realtimeSpeed.Load()
 		newSpeed := int64(float64(oldSpeed)*0.3 + float64(delta)*0.7)
 		n.realtimeSpeed.Store(newSpeed)
 	}
 }
 
-// GetInitialAlphaBeta 获取调度先验值 (整合冷却时间惩罚)
+// CanHandleTask 判断节点是否具备处理该任务的能力
+func (s *ReputationStore) CanHandleTask(url string, totalSize int64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	n, ok := s.nodes[url]
+	if !ok {
+		return true
+	}
+
+	if totalSize <= 0 {
+		return true
+	}
+
+	if n.SupportsRange {
+		return true
+	}
+
+	if totalSize <= n.MaxFullFileSize {
+		return true
+	}
+
+	return false
+}
+
+// GetInitialAlphaBeta 获取调度先验值
 func (s *ReputationStore) GetInitialAlphaBeta(url string) (float64, float64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -149,18 +225,19 @@ func (s *ReputationStore) GetInitialAlphaBeta(url string) (float64, float64) {
 
 	alpha := 1.0 + float64(n.TotalSuccess)*0.1
 	beta := 1.0 + float64(n.TotalFail)*0.5
-	
-	// 如果处于冷却期内，给予极高的阻力系数 (beta++)
+
 	if time.Now().Before(n.BackoffUntil) {
 		remaining := time.Until(n.BackoffUntil).Seconds()
-		// 冷却时间越久，阻力越大
 		beta += remaining * 5.0
 	}
-	
-	// 边界限制
-	if alpha > 100 { alpha = 100 }
-	if beta > 500 { beta = 500 }
-	
+
+	if alpha > 100 {
+		alpha = 100
+	}
+	if beta > 500 {
+		beta = 500
+	}
+
 	return alpha, beta
 }
 
@@ -185,7 +262,7 @@ func (s *ReputationStore) saveIfDirty() {
 		s.mu.Unlock()
 		return
 	}
-	
+
 	data, err := json.MarshalIndent(s.nodes, "", "  ")
 	s.dirty = false
 	s.mu.Unlock()
@@ -213,34 +290,49 @@ func (s *ReputationStore) GetDetailedStats() map[string][]map[string]interface{}
 		if module == "" {
 			module = "unknown"
 		}
+// 核心状态判定逻辑
+status := "available"
 
-		// 计算状态
-		status := "available"
-		if now.Before(n.BackoffUntil) {
-			status = "limited"
-		} else if n.ConsecutiveFails >= 3 {
-			status = "error"
-		}
+if n.ConsecutiveFails > 0 {
+	// 只要有失败记录，就不再是 Available
+	if n.ConsecutiveFails >= s.policy.ConsecutiveFailLimit {
+		status = "error"
+	} else {
+		status = "limited"
+	}
+}
 
-		// 计算可用率 (简单版)
+// 能力受限判定
+if status == "available" && !n.SupportsRange {
+	status = "limited"
+}
+
+// 强制冷却判定 (优先级最高)
+if now.Before(n.BackoffUntil) {
+	if status != "error" {
+		status = "limited"
+	}
+}
 		availability := 1.0
 		total := n.TotalSuccess + n.TotalFail
 		if total > 0 {
 			availability = float64(n.TotalSuccess) / float64(total)
 		}
 
-		// 计算当前权重先验 (alpha/beta)
 		alpha, beta := s.GetInitialAlphaBeta(n.URL)
 
 		nodeStats := map[string]interface{}{
-			"url":           n.URL,
-			"status":        status,
-			"current_speed": float64(n.realtimeSpeed.Load()),
-			"total_bytes":   n.TotalBytes,
-			"availability":  availability,
-			"weight":        alpha / (alpha + beta),
-			"success_count": n.TotalSuccess,
-			"fail_count":    n.TotalFail,
+			"url":                n.URL,
+			"status":             status,
+			"current_speed":      float64(n.realtimeSpeed.Load()),
+			"total_bytes":        n.TotalBytes,
+			"availability":       availability,
+			"weight":             alpha / (alpha + beta),
+			"success_count":      n.TotalSuccess,
+			"fail_count":         n.TotalFail,
+			"supports_range":     n.SupportsRange,
+			"reason":             n.Reason,
+			"max_full_file_size": n.MaxFullFileSize,
 		}
 
 		result[module] = append(result[module], nodeStats)

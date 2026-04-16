@@ -26,7 +26,7 @@ import (
 type DefaultEngine struct {
 	storageMgr *storage.StorageManager
 	reputation *scheduler.ReputationStore
-	config     config.EngineConfig
+	policy     *config.EnginePolicy
 	httpClient *http.Client
 	mu         sync.Mutex
 
@@ -50,25 +50,28 @@ func NewDownloadEngine(cacheDir string, cacheSizeMB int, cfg config.EngineConfig
 		return nil, err
 	}
 
-	// 初始化持久化信誉库
-	rep, _ := scheduler.NewReputationStore(filepath.Join(cacheDir, "reputation.json"))
+	// 核心架构升级：将外部配置融合进中心化策略对象
+	policy := config.NewEnginePolicy(cfg)
 
-	// 初始化传输层客户端 (使用内置的高性能默认值)
+	// 初始化持久化信誉库，注入信誉策略
+	rep, _ := scheduler.NewReputationStore(filepath.Join(cacheDir, "reputation.json"), policy.Reputation)
+
+	// 初始化传输层客户端 (使用策略参数)
 	httpClient := &http.Client{
 		Transport: &http.Transport{
-			MaxIdleConns:        200,
-			MaxIdleConnsPerHost: 50,
-			IdleConnTimeout:     90 * time.Second,
+			MaxIdleConns:        policy.Transport.MaxIdleConns,
+			MaxIdleConnsPerHost: policy.Transport.MaxIdleConnsPerHost,
+			IdleConnTimeout:     policy.Transport.IdleConnTimeout,
 			DisableCompression:  true,
 			ForceAttemptHTTP2:   true,
 		},
-		Timeout: 60 * time.Second,
+		Timeout: policy.Transport.Timeout,
 	}
 
 	e := &DefaultEngine{
 		storageMgr: sm,
 		reputation: rep,
-		config:     cfg,
+		policy:     policy,
 		httpClient: httpClient,
 	}
 
@@ -89,7 +92,9 @@ func (e *DefaultEngine) speedSamplerLoop() {
 		e.lastSampleBytes = currentTotal
 
 		oldSpeed := e.currentSpeed.Load()
-		newSpeed := int64(float64(oldSpeed)*0.3 + float64(delta)*0.7)
+		// 使用策略中的平滑因子
+		smooth := e.policy.Reputation.EWMASmoothFactor
+		newSpeed := int64(float64(oldSpeed)*smooth + float64(delta)*(1.0-smooth))
 		e.currentSpeed.Store(newSpeed)
 
 		// 2. 更新全局吞吐速率 (EWMA)
@@ -98,7 +103,7 @@ func (e *DefaultEngine) speedSamplerLoop() {
 		e.lastSampleGlobalBytes = currentGlobal
 
 		oldGlobalSpeed := e.globalCurrentSpeed.Load()
-		newGlobalSpeed := int64(float64(oldGlobalSpeed)*0.3 + float64(deltaGlobal)*0.7)
+		newGlobalSpeed := int64(float64(oldGlobalSpeed)*smooth + float64(deltaGlobal)*(1.0-smooth))
 		e.globalCurrentSpeed.Store(newGlobalSpeed)
 
 		// 3. 触发各节点实时速率采样
@@ -140,7 +145,7 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 		f, err := os.Open(e.storageMgr.GetCachePath(resourceID))
 		if err == nil {
 			defer f.Close()
-			_, err = io.Copy(cw, f) // 写入 cw 也会增加 globalTotalBytes
+			_, err = io.Copy(cw, f)
 			return err
 		}
 	}
@@ -153,12 +158,12 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 		return err
 	}
 
-	// 动态计算位图精度 (根据配置的 SliceSizeKB)
-	sliceSize := int64(e.config.SliceSizeKB) * 1024
+	// 动态计算位图精度
+	sliceSize := e.policy.Scheduling.MinSliceSize
 	numChunks := int((meta.Size + sliceSize - 1) / sliceSize)
 
 	ulog.Debugf("🧩 Blob Partitioning Strategy (%s): Total %s, SliceSize: %d KB, Total Slices: %d",
-		resourceID[:12], ulog.FormatBytes(meta.Size), e.config.SliceSizeKB, numChunks)
+		resourceID[:12], ulog.FormatBytes(meta.Size), sliceSize/1024, numChunks)
 
 	bitmap, err := storage.NewBitmap(metaPath, numChunks)
 	if err != nil {
@@ -172,8 +177,7 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 	}
 
 	balancer := scheduler.NewWeightBalancer(rp.GetModule(), nodes, e.reputation)
-	sch := scheduler.NewAdaptiveScheduler(meta.Size)
-
+	sch := scheduler.NewAdaptiveScheduler(meta.Size, e.policy.Scheduling)
 	// 断点续传初始化
 	firstUnfinished := 0
 	for i := 0; i < numChunks; i++ {
@@ -196,7 +200,8 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 
 	// 6. 启动 Worker 池
 	pool := transport.NewWorkerPool(
-		e.config.MaxConcurrency,
+		e.policy.Transport.MaxConcurrency,
+		e.policy.Transport,
 		e.httpClient,
 		balancer,
 		sch,
@@ -204,7 +209,7 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 		resourceID,
 		f,
 		func(offset int, size int64) {
-			e.totalBytes.Add(size) // 增加中继加速下载计数
+			e.totalBytes.Add(size)
 			startIdx := offset / int(sliceSize)
 			endIdx := int(int64(offset)+size-1) / int(sliceSize)
 			for i := startIdx; i <= endIdx; i++ {
@@ -235,7 +240,7 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 
 	go func() {
 		defer wg.Done()
-		streamErr = merger.StreamTo(gCtx, cw) // 写入 cw 也会增加 globalTotalBytes
+		streamErr = merger.StreamTo(gCtx, cw)
 	}()
 
 	wg.Wait()
@@ -285,8 +290,12 @@ func (e *DefaultEngine) GetReputationStore() *scheduler.ReputationStore {
 
 // Report 允许外部模块（如探测任务）向引擎反馈节点表现，自动注入模块标签
 func (e *DefaultEngine) Report(rp provider.ResourceProvider, url string, bytes int64, duration time.Duration, success bool) {
+	e.ReportWithReason(rp, url, bytes, duration, success, scheduler.ReasonNone)
+}
+
+func (e *DefaultEngine) ReportWithReason(rp provider.ResourceProvider, url string, bytes int64, duration time.Duration, success bool, reason string) {
 	if e.reputation != nil && rp != nil {
-		e.reputation.Report(rp.GetModule(), url, bytes, duration, success)
+		e.reputation.ReportWithReason(rp.GetModule(), url, bytes, duration, success, reason)
 	}
 }
 

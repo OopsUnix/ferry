@@ -5,23 +5,22 @@ package scheduler
 import (
 	"sync"
 
+	"docker-relay-service/internal/config"
 	"docker-relay-service/internal/engine/model"
 )
 
 // AdaptiveScheduler 自适应调度器
 type AdaptiveScheduler struct {
-	mu           sync.Mutex
-	totalSize    int64
-	cursor       int64 // 当前已分配到的字节偏移量
-	minChunkSize int64 // 最小分片 (1MB)
-	maxChunkSize int64 // 最大分片 (32MB)
+	mu     sync.Mutex
+	policy config.SchedulingPolicy
+	totalSize int64
+	cursor    int64 // 当前已分配到的字节偏移量
 }
 
-func NewAdaptiveScheduler(totalSize int64) *AdaptiveScheduler {
+func NewAdaptiveScheduler(totalSize int64, policy config.SchedulingPolicy) *AdaptiveScheduler {
 	return &AdaptiveScheduler{
-		totalSize:    totalSize,
-		minChunkSize: 1024 * 1024,
-		maxChunkSize: 32 * 1024 * 1024,
+		totalSize: totalSize,
+		policy:    policy,
 	}
 }
 
@@ -34,22 +33,21 @@ func (s *AdaptiveScheduler) GetNextRange(perf *model.NodePerformance) (*model.Do
 		return nil, false
 	}
 
-	// 自适应分片计算：基准大小为 4MB
-	// 根据带宽画像调整：ChunkSize = Base * (BW_MB/s)^0.5
-	baseSize := float64(4 * 1024 * 1024)
+	// 自适应分片计算
+	baseSize := s.policy.BaseChunkSize
 	bwMB := perf.AvgBandwidth / (1024 * 1024)
 	
-	if bwMB < 0.1 { bwMB = 0.1 } // 极速兜底
+	if bwMB < 0.1 { bwMB = 0.1 } 
 	
 	// 动态计算本次申请的大小
-	chunkSize := int64(baseSize * (bwMB / 2.0)) // 线性调节，带宽每增加 2MB/s，分片增加 4MB
+	chunkSize := int64(baseSize * (bwMB / s.policy.AdaptivityFactor))
 	
 	// 边界约束
-	if chunkSize < s.minChunkSize {
-		chunkSize = s.minChunkSize
+	if chunkSize < s.policy.MinSliceSize {
+		chunkSize = s.policy.MinSliceSize
 	}
-	if chunkSize > s.maxChunkSize {
-		chunkSize = s.maxChunkSize
+	if chunkSize > s.policy.MaxSliceSize {
+		chunkSize = s.policy.MaxSliceSize
 	}
 
 	start := s.cursor
@@ -77,4 +75,8 @@ func (s *AdaptiveScheduler) Progress() float64 {
 	defer s.mu.Unlock()
 	if s.totalSize == 0 { return 100 }
 	return float64(s.cursor) / float64(s.totalSize) * 100
+}
+
+func (s *AdaptiveScheduler) TotalSize() int64 {
+	return s.totalSize
 }

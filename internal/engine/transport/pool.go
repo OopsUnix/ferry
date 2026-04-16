@@ -8,10 +8,12 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"docker-relay-service/internal/config"
 	"docker-relay-service/internal/engine/model"
 	"docker-relay-service/internal/engine/provider"
 	"docker-relay-service/internal/engine/scheduler"
@@ -29,6 +31,7 @@ type ActiveTask struct {
 // WorkerPool 任务执行池
 type WorkerPool struct {
 	maxConcurrency int
+	policy         config.TransportPolicy
 	client         *http.Client
 	balancer       *scheduler.WeightBalancer
 	scheduler      *scheduler.AdaptiveScheduler
@@ -48,6 +51,7 @@ type WorkerPool struct {
 
 func NewWorkerPool(
 	maxConcurrency int,
+	policy config.TransportPolicy,
 	client *http.Client,
 	balancer *scheduler.WeightBalancer,
 	sch *scheduler.AdaptiveScheduler,
@@ -59,6 +63,7 @@ func NewWorkerPool(
 ) *WorkerPool {
 	return &WorkerPool{
 		maxConcurrency: maxConcurrency,
+		policy:         policy,
 		client:         client,
 		balancer:       balancer,
 		scheduler:      sch,
@@ -110,14 +115,14 @@ func (p *WorkerPool) Start(ctx context.Context) error {
 				p.onWorkerCount(1)
 				defer p.onWorkerCount(-1)
 			}
-			worker := NewDownloadWorker(workerID, p.client, p.provider, p.resourceID, p.destFile)
+			worker := NewDownloadWorker(workerID, p.client, p.provider, p.resourceID, p.destFile, p.policy)
 
 			for {
 				select {
 				case <-ctxChild.Done():
 					return
 				default:
-					bestNode := p.balancer.SelectBestNode()
+					bestNode := p.balancer.SelectNodeForTask(p.scheduler.TotalSize())
 					perf := p.balancer.GetNodePerf(bestNode)
 					
 					dr, ok := p.scheduler.GetNextRange(perf)
@@ -125,11 +130,6 @@ func (p *WorkerPool) Start(ctx context.Context) error {
 						return
 					}
 
-					// 🎯 实时申领日志
-					ulog.Debugf("🎯 Node [%s] claimed range [%d-%d] (%s)", 
-						bestNode, dr.Start, dr.End, ulog.FormatBytes(dr.End-dr.Start+1))
-
-					// 注册为活动任务
 					p.mu.Lock()
 					p.activeTasks[dr.Start] = &ActiveTask{
 						Range: dr, StartTime: time.Now(), MirrorURL: bestNode,
@@ -138,13 +138,11 @@ func (p *WorkerPool) Start(ctx context.Context) error {
 
 					err := p.executeWithRetry(ctxChild, worker, bestNode, dr)
 					
-					// 清理活动任务
 					p.mu.Lock()
 					delete(p.activeTasks, dr.Start)
 					p.mu.Unlock()
 
 					if err != nil {
-						// 如果 Context 已经取消且任务已标记完成，则不视为错误
 						p.mu.Lock()
 						done := p.completed[dr.Start]
 						p.mu.Unlock()
@@ -174,7 +172,6 @@ func (p *WorkerPool) Start(ctx context.Context) error {
 	return nil
 }
 
-// monitorHedging 监控长尾任务并触发对冲
 func (p *WorkerPool) monitorHedging(ctx context.Context) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
@@ -185,9 +182,9 @@ func (p *WorkerPool) monitorHedging(ctx context.Context) {
 			return
 		case <-ticker.C:
 			p95 := p.balancer.GetP95Latency()
-			threshold := time.Duration(float64(p95) * 1.5)
-			if threshold < 3*time.Second {
-				threshold = 3 * time.Second
+			threshold := time.Duration(float64(p95) * p.policy.HedgeThresholdMult)
+			if threshold < p.policy.MinHedgeDelay {
+				threshold = p.policy.MinHedgeDelay
 			}
 
 			p.mu.Lock()
@@ -201,9 +198,9 @@ func (p *WorkerPool) monitorHedging(ctx context.Context) {
 			p.mu.Unlock()
 
 			for _, task := range toHedge {
-				fastest := p.balancer.SelectBestNode()
+				fastest := p.balancer.SelectNodeForTask(p.scheduler.TotalSize())
 				if fastest == task.MirrorURL {
-					continue // 避免在同一个慢节点上对冲
+					continue 
 				}
 				
 				atomic.AddInt32(&p.hedgeCount, 1)
@@ -215,7 +212,7 @@ func (p *WorkerPool) monitorHedging(ctx context.Context) {
 						p.onWorkerCount(1)
 						defer p.onWorkerCount(-1)
 					}
-					worker := NewDownloadWorker(-1, p.client, p.provider, p.resourceID, p.destFile)
+					worker := NewDownloadWorker(-1, p.client, p.provider, p.resourceID, p.destFile, p.policy)
 					_ = p.executeWithRetry(ctx, worker, node, t.Range)
 				}(task, fastest)
 			}
@@ -224,13 +221,10 @@ func (p *WorkerPool) monitorHedging(ctx context.Context) {
 }
 
 func (p *WorkerPool) executeWithRetry(ctx context.Context, w *DownloadWorker, node string, r *model.DownloadRange) error {
-	maxRetries := 3
-	
-	// 获取该分片的专用写锁
+	maxRetries := p.policy.MaxRetries
 	rangeLock := p.getRangeLock(r.Start)
 
 	for i := 0; i <= maxRetries; i++ {
-		// 1. 快速检查是否已有其他 Worker 完成了该任务
 		p.mu.Lock()
 		if p.completed[r.Start] {
 			p.mu.Unlock()
@@ -240,8 +234,8 @@ func (p *WorkerPool) executeWithRetry(ctx context.Context, w *DownloadWorker, no
 
 		currentNode := node
 		if i > 0 {
-			currentNode = p.balancer.SelectBestNode()
-			delay := time.Duration(math.Pow(2, float64(i-1))) * 500 * time.Millisecond
+			currentNode = p.balancer.SelectNodeForTask(p.scheduler.TotalSize())
+			delay := time.Duration(math.Pow(p.policy.BackoffBase, float64(i-1))) * p.policy.RetryDelay
 			
 			select {
 			case <-ctx.Done():
@@ -250,13 +244,10 @@ func (p *WorkerPool) executeWithRetry(ctx context.Context, w *DownloadWorker, no
 			}
 		}
 
-		// 2. 执行下载操作 (内部会进行 HTTP 请求，但不立即写锁)
 		res, err := w.Execute(ctx, currentNode, r)
 		
 		if err == nil {
-			// 3. 核心保护逻辑：尝试获取分片写锁并标记完成
 			rangeLock.Lock()
-			
 			p.mu.Lock()
 			alreadyDone := p.completed[r.Start]
 			if !alreadyDone {
@@ -265,7 +256,7 @@ func (p *WorkerPool) executeWithRetry(ctx context.Context, w *DownloadWorker, no
 			p.mu.Unlock()
 
 			if !alreadyDone {
-				p.balancer.UpdateStats(currentNode, res.Duration, res.Size, true)
+				p.balancer.UpdateStats(currentNode, res.Duration, res.Size, true, scheduler.ReasonNone)
 				if p.onChunkDone != nil {
 					p.onChunkDone(int(r.Start), res.Size)
 				}
@@ -274,8 +265,18 @@ func (p *WorkerPool) executeWithRetry(ctx context.Context, w *DownloadWorker, no
 			return nil
 		}
 
-		p.balancer.UpdateStats(currentNode, 0, 0, false)
-		// 只有在重试到最后一次且仍未由其他节点完成时，才打印警告
+		reason := scheduler.ReasonNone
+		errStr := err.Error()
+		if strings.Contains(errStr, "400") {
+			reason = scheduler.ReasonRangeUnsupported
+		} else if strings.Contains(errStr, "429") {
+			reason = scheduler.ReasonRateLimit
+		} else if strings.Contains(errStr, "timeout") {
+			reason = scheduler.ReasonTimeout
+		}
+
+		p.balancer.UpdateStats(currentNode, 0, 0, false, reason)
+
 		p.mu.Lock()
 		doneByOthers := p.completed[r.Start]
 		p.mu.Unlock()
@@ -283,7 +284,7 @@ func (p *WorkerPool) executeWithRetry(ctx context.Context, w *DownloadWorker, no
 		if !doneByOthers {
 			ulog.Warnf("Range [%d-%d] failed on %s (Attempt %d): %v", r.Start, r.End, currentNode, i+1, err)
 		} else {
-			return nil // 已有他人完成，优雅退出
+			return nil
 		}
 	}
 

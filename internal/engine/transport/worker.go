@@ -10,6 +10,7 @@ import (
 	"os"
 	"time"
 
+	"docker-relay-service/internal/config"
 	"docker-relay-service/internal/engine/model"
 	"docker-relay-service/internal/engine/provider"
 )
@@ -21,15 +22,17 @@ type DownloadWorker struct {
 	provider   provider.ResourceProvider
 	resourceID string
 	destFile   *os.File
+	policy     config.TransportPolicy
 }
 
-func NewDownloadWorker(id int, client *http.Client, rp provider.ResourceProvider, resID string, file *os.File) *DownloadWorker {
+func NewDownloadWorker(id int, client *http.Client, rp provider.ResourceProvider, resID string, file *os.File, policy config.TransportPolicy) *DownloadWorker {
 	return &DownloadWorker{
 		id:         id,
 		client:     client,
 		provider:   rp,
 		resourceID: resID,
 		destFile:   file,
+		policy:     policy,
 	}
 }
 
@@ -58,6 +61,12 @@ func (w *DownloadWorker) Execute(ctx context.Context, node string, r *model.Down
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		if resp.StatusCode == http.StatusBadRequest {
+			return nil, fmt.Errorf("HTTP 400: potential range unsupported")
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return nil, fmt.Errorf("HTTP 429: rate limited")
+		}
 		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 
