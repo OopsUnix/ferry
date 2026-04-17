@@ -1,8 +1,10 @@
 package config
 
 import (
-	"bufio"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,10 +16,12 @@ import (
 
 // MirrorPool 镜源池结构体
 type MirrorPool struct {
-	mirrors   []string
+	mirrors   map[string][]string // registry -> mirrors
 	mu        sync.RWMutex
 	lastCheck time.Time
-	config    *MirrorConfig
+	config    RelayBlock
+	source    string
+	isRemote  bool
 }
 
 var (
@@ -27,133 +31,225 @@ var (
 )
 
 // InitMirrorPool 初始化全局镜源池
-func InitMirrorPool(config *MirrorConfig) error {
+func InitMirrorPool(cfg RelayBlock) error {
+
 	var err error
 	poolOnce.Do(func() {
-		GlobalMirrorPool = &MirrorPool{
-			config: config,
+		source := cfg.Source
+		if source == "" {
+			source = "https://raw.githubusercontent.com/oopsunix/script/refs/heads/main/mirrors/mirrors.json"
 		}
-		err = GlobalMirrorPool.LoadFromFile()
+
+		GlobalMirrorPool = &MirrorPool{
+			mirrors:  make(map[string][]string),
+			config:   cfg,
+			source:   source,
+			isRemote: strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://"),
+		}
+		
+		err = GlobalMirrorPool.Load()
+		if err == nil {
+			go GlobalMirrorPool.StartUpdateLoop()
+		}
 	})
 	return err
 }
 
-// LoadFromFile 从当前运行目录下的mirrors.txt加载镜源
-func (mp *MirrorPool) LoadFromFile() error {
-	// 获取当前工作目录
-	cwd, err := os.Getwd()
-	if err != nil {
-		return fmt.Errorf("获取当前工作目录失败: %w", err)
+// Load 根据源类型加载镜源
+func (mp *MirrorPool) Load() error {
+	if mp.isRemote {
+		return mp.LoadFromRemote()
 	}
-
-	mirrorsFile := filepath.Join(cwd, "mirrors.txt")
-	mirrors, err := LoadMirrors(mirrorsFile)
-	if err != nil {
-		// 如果文件不存在，使用默认镜源
-		if os.IsNotExist(err) {
-			ulog.Info(fmt.Sprintf("镜源文件 %s 不存在，使用默认镜源", mirrorsFile))
-			mirrors = getDefaultMirrors()
-		} else {
-			return fmt.Errorf("加载镜源文件失败: %w", err)
-		}
-	}
-
-	mp.mu.Lock()
-	mp.mirrors = mirrors
-	mp.lastCheck = time.Now()
-	mp.mu.Unlock()
-
-	return nil
-}
-
-// GetMirrors 获取所有可用镜源
-func (mp *MirrorPool) GetMirrors() []string {
-	mp.mu.RLock()
-	defer mp.mu.RUnlock()
-
-	// 复制切片以避免并发修改
-	result := make([]string, len(mp.mirrors))
-	copy(result, mp.mirrors)
-	return result
-}
-
-// GetMirror 根据索引获取镜源
-func (mp *MirrorPool) GetMirror(index int) string {
-	mp.mu.RLock()
-	defer mp.mu.RUnlock()
-
-	if index < 0 || index >= len(mp.mirrors) {
-		return ""
-	}
-	return mp.mirrors[index]
-}
-
-// Count 获取镜源数量
-func (mp *MirrorPool) Count() int {
-	mp.mu.RLock()
-	defer mp.mu.RUnlock()
-	return len(mp.mirrors)
-}
-
-// Reload 重新加载镜源
-func (mp *MirrorPool) Reload() error {
 	return mp.LoadFromFile()
 }
 
-// IsHealthy 检查镜源池是否健康（有可用镜源）
-func (mp *MirrorPool) IsHealthy() bool {
-	mp.mu.RLock()
-	defer mp.mu.RUnlock()
-	return len(mp.mirrors) > 0
+// LoadFromFile 从本地文件加载镜源 (JSON 格式)
+func (mp *MirrorPool) LoadFromFile() error {
+	path := mp.source
+	if !filepath.IsAbs(path) {
+		cwd, _ := os.Getwd()
+		path = filepath.Join(cwd, path)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			ulog.Warnf("镜源文件 %s 不存在，跳过本地加载", path)
+			return nil
+		}
+		return fmt.Errorf("读取镜源文件失败: %w", err)
+	}
+
+	return mp.updateFromJSON(data)
 }
 
-// LoadMirrors 读取mirrors.txt文件并返回非空的镜像URL列表
-func LoadMirrors(path string) ([]string, error) {
-	f, err := os.Open(path)
+// LoadFromRemote 从远端 URL 加载镜源
+func (mp *MirrorPool) LoadFromRemote() error {
+	ulog.Infof("正在从远端获取最新镜像源: %s", mp.source)
+	
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Get(mp.source)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("请求远端镜源失败: %w", err)
 	}
-	defer f.Close()
+	defer resp.Body.Close()
 
-	var mirrors []string
-	s := bufio.NewScanner(f)
-	for s.Scan() {
-		line := strings.TrimSpace(s.Text())
-		// 跳过空行和注释行
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("远端镜源返回异常状态码: %d", resp.StatusCode)
+	}
+
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("读取远端镜源内容失败: %w", err)
+	}
+
+	return mp.updateFromJSON(data)
+}
+
+// updateFromJSON 解析 JSON 并更新内存池，执行去重
+func (mp *MirrorPool) updateFromJSON(data []byte) error {
+	var newMirrors map[string][]string
+	if err := json.Unmarshal(data, &newMirrors); err != nil {
+		// 尝试兼容旧的 txt 格式 (如果内容不像 JSON)
+		if !strings.HasPrefix(strings.TrimSpace(string(data)), "{") {
+			ulog.Infof("尝试按旧版文本格式解析镜源...")
+			return mp.updateFromText(data)
+		}
+		return fmt.Errorf("解析镜源 JSON 失败: %w", err)
+	}
+
+	mp.mu.Lock()
+	defer mp.mu.Unlock()
+
+	totalCount := 0
+	for reg, urls := range newMirrors {
+		uniqueURLs := deduplicate(urls)
+		mp.mirrors[reg] = uniqueURLs
+		totalCount += len(uniqueURLs)
+	}
+	
+	mp.lastCheck = time.Now()
+	ulog.Infof("✅ 镜像源已更新 (共加载 %d 个 Registry, %d 个地址)", len(mp.mirrors), totalCount)
+	return nil
+}
+
+// updateFromText 兼容旧的按行读取格式 (仅支持映射到 docker.io)
+func (mp *MirrorPool) updateFromText(data []byte) error {
+	lines := strings.Split(string(data), "\n")
+	var urls []string
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		// 验证URL格式
 		if strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://") {
-			mirrors = append(mirrors, line)
-		} else {
-			ulog.Info(fmt.Sprintf("跳过无效的镜源URL: %s", line))
+			urls = append(urls, line)
 		}
 	}
-
-	if err := s.Err(); err != nil {
-		return nil, err
-	}
-
-	return mirrors, nil
+	
+	mp.mu.Lock()
+	defer mp.mu.Unlock()
+	mp.mirrors["docker.io"] = deduplicate(urls)
+	mp.lastCheck = time.Now()
+	return nil
 }
 
-// getDefaultMirrors 获取默认镜源列表
-// 从mirrors.txt文件读取，如果文件不存在则返回空列表
-func getDefaultMirrors() []string {
-	// 获取当前工作目录
-	cwd, err := os.Getwd()
-	if err != nil {
-		ulog.Info(fmt.Sprintf("获取当前工作目录失败: %v", err))
+// deduplicate 字符串切片去重
+func deduplicate(input []string) []string {
+	m := make(map[string]struct{})
+	var result []string
+	for _, s := range input {
+		s = strings.TrimRight(strings.TrimSpace(s), "/")
+		if s == "" {
+			continue
+		}
+		if _, ok := m[s]; !ok {
+			m[s] = struct{}{}
+			result = append(result, s)
+		}
+	}
+	return result
+}
+
+// StartUpdateLoop 启动监控与更新循环
+func (mp *MirrorPool) StartUpdateLoop() {
+	if mp.isRemote {
+		interval := time.Duration(mp.config.UpdateInterval) * time.Hour
+		if interval <= 0 {
+			interval = 72 * time.Hour
+		}
+		
+		ticker := time.NewTicker(interval)
+		ulog.Infof("已启动远端镜源定时更新 (间隔: %v)", interval)
+		for range ticker.C {
+			if err := mp.LoadFromRemote(); err != nil {
+				ulog.Warnf("定时更新远端镜源失败: %v", err)
+			}
+		}
+	} else {
+		// 本地文件监控 (简单轮询修改时间)
+		path := mp.source
+		if !filepath.IsAbs(path) {
+			cwd, _ := os.Getwd()
+			path = filepath.Join(cwd, path)
+		}
+
+		ulog.Infof("已启动本地镜源文件监控: %s", path)
+		var lastMod time.Time
+		if info, err := os.Stat(path); err == nil {
+			lastMod = info.ModTime()
+		}
+
+		ticker := time.NewTicker(10 * time.Second)
+		for range ticker.C {
+			info, err := os.Stat(path)
+			if err != nil {
+				continue
+			}
+			if info.ModTime().After(lastMod) {
+				ulog.Infof("检测到本地镜源文件变动，正在重新加载...")
+				if err := mp.LoadFromFile(); err == nil {
+					lastMod = info.ModTime()
+				}
+			}
+		}
+	}
+}
+
+// GetMirrors 获取指定 Registry 的可用镜源
+func (mp *MirrorPool) GetMirrors(registry ...string) []string {
+	reg := "docker.io"
+	if len(registry) > 0 && registry[0] != "" {
+		reg = registry[0]
+	}
+
+	mp.mu.RLock()
+	defer mp.mu.RUnlock()
+
+	urls, ok := mp.mirrors[reg]
+	if !ok {
 		return []string{}
 	}
 
-	mirrorsFile := filepath.Join(cwd, "mirrors.txt")
-	mirrors, err := LoadMirrors(mirrorsFile)
-	if err != nil {
-		ulog.Info(fmt.Sprintf("读取默认镜源文件失败: %v", err))
-		return []string{}
-	}
+	// 复制切片以避免并发修改
+	result := make([]string, len(urls))
+	copy(result, urls)
+	return result
+}
 
-	return mirrors
+// GetAllRegistries 获取所有已配置的 Registry 列表
+func (mp *MirrorPool) GetAllRegistries() []string {
+	mp.mu.RLock()
+	defer mp.mu.RUnlock()
+	
+	regs := make([]string, 0, len(mp.mirrors))
+	for r := range mp.mirrors {
+		regs = append(regs, r)
+	}
+	return regs
+}
+
+// IsHealthy 检查指定 Registry 是否有可用镜源
+func (mp *MirrorPool) IsHealthy(registry ...string) bool {
+	return len(mp.GetMirrors(registry...)) > 0
 }

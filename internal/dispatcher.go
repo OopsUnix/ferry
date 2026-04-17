@@ -28,6 +28,11 @@ func NewCoreDispatcher(cfg *config.Config) *CoreDispatcher {
 
 // Init 全局初始化操作
 func (c *CoreDispatcher) Init(mirrorsPath string, accelerate bool, isHTTPS bool, listenAddr string) error {
+	// 0. 注入命令行参数覆盖
+	if mirrorsPath != "" {
+		c.Cfg.Relay.Source = mirrorsPath
+	}
+
 	// 1. 获取 Docker 镜像模块配置
 	mCfg := c.Cfg.GetMirrorConfig("docker-registry")
 	dockerEnabled := mCfg != nil && mCfg.Enabled
@@ -35,14 +40,15 @@ func (c *CoreDispatcher) Init(mirrorsPath string, accelerate bool, isHTTPS bool,
 	// 如果用户通过命令行强制关闭加速，则覆盖配置
 	effectiveAccelerate := accelerate && dockerEnabled
 
-	// 2. 初始化镜源池 (关键：加载 mirrors.txt)
-	if mCfg != nil {
-		// 初始化全局镜源池，这样 api.Handler 内部才能获取到全量镜源
-		config.InitMirrorPool(mCfg)
-	}
+	// 2. 初始化全局镜源池 (支持远端 URL 或本地 JSON 文件，带自动更新)
+	config.InitMirrorPool(c.Cfg.Relay)
 
-	// 3. 准备镜源列表 (BaseURL 通常作为主上游)
-	mirrors, _ := config.LoadMirrors(mirrorsPath)
+	// 3. 准备初始镜源列表 (主要用于获取主 Registry 的元数据)
+	var mirrors []string
+	if config.GlobalMirrorPool != nil {
+		mirrors = config.GlobalMirrorPool.GetMirrors("docker.io")
+	}
+	
 	if len(mirrors) == 0 {
 		mirrors = []string{"https://registry-1.docker.io"}
 	}

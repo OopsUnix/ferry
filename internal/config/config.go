@@ -18,8 +18,8 @@ type Config struct {
 	// 下载配置
 	Download DownloadConfig `mapstructure:"download" yaml:"download" json:"download"`
 
-	// 镜源配置列表
-	Mirror []MirrorConfig `mapstructure:"mirror" yaml:"mirror" json:"mirror"`
+	// 中继加速全局配置与策略
+	Relay RelayBlock `mapstructure:"relay" yaml:"relay" json:"relay"`
 }
 
 // ServerConfig 服务器配置
@@ -61,7 +61,14 @@ type EngineConfig struct {
 	SliceSizeKB    int `mapstructure:"slice_size_kb" yaml:"slice_size_kb" json:"slice_size_kb"`
 }
 
-// MirrorConfig 针对特定仓库的加速配置
+// RelayBlock 中继加速配置块
+type RelayBlock struct {
+	Source         string         `mapstructure:"source" yaml:"source" json:"source"`
+	UpdateInterval int            `mapstructure:"update_interval" yaml:"update_interval" json:"update_interval"`
+	Mirror         []MirrorConfig `mapstructure:"mirror" yaml:"mirror" json:"mirror"`
+}
+
+// MirrorConfig 针对特定服务的加速策略配置
 type MirrorConfig struct {
 	Name                         string `mapstructure:"name" yaml:"name" json:"name"`
 	Enabled                      bool   `mapstructure:"enabled" yaml:"enabled" json:"enabled"`
@@ -94,13 +101,16 @@ download:
     engine:
         max_concurrency: 200               # 全局最大并发下载数
         slice_size_kb: 1024                # 调度位图精度 (KB)
-mirror:
-  - name: docker-registry
-    enabled: true  
-    chunk_size: 0                          # 每个分片大小（字节），≤0 表示启用自适应分片
-    concurrency: 50                        # 并行下载线程数
-    sentinel_image: library/alpine:latest  # 初始镜源画像探测镜像
-    initial_probe_disabled_duration: 24    # 镜源出错熔断时间 (小时)
+relay:
+    source: ""                             # 镜像源文件路径 (本地路径或远程URL)，留空使用默认远端源
+    update_interval: 72                    # 远端镜像源更新间隔 (小时)，默认3天
+    mirror:
+      - name: docker-registry
+        enabled: true  
+        chunk_size: 0                      # 每个分片大小（字节），≤0 表示启用自适应分片
+        concurrency: 50                    # 并行下载线程数
+        sentinel_image: library/alpine:latest  # 初始镜源画像探测镜像
+        initial_probe_disabled_duration: 24    # 镜源出错熔断时间 (小时)
 `
 
 // DefaultConfig 返回默认配置对象 (供代码内部缺省使用)
@@ -132,14 +142,18 @@ func DefaultConfig() *Config {
 				SliceSizeKB:    1024,
 			},
 		},
-		Mirror: []MirrorConfig{
-			{
-				Name:                         "docker-registry",
-				Enabled:                      true,
-				ChunkSize:                    0,
-				Concurrency:                  50,
-				SentinelImage:                "library/alpine:latest",
-				InitialProbeDisabledDuration: 24,
+		Relay: RelayBlock{
+			Source:         "",
+			UpdateInterval: 72,
+			Mirror: []MirrorConfig{
+				{
+					Name:                         "docker-registry",
+					Enabled:                      true,
+					ChunkSize:                    0,
+					Concurrency:                  50,
+					SentinelImage:                "library/alpine:latest",
+					InitialProbeDisabledDuration: 24,
+				},
 			},
 		},
 	}
@@ -203,7 +217,7 @@ func (c *Config) Validate() error {
 	}
 
 	totalMirrorConcurrency := 0
-	for _, m := range c.Mirror {
+	for _, m := range c.Relay.Mirror {
 		if m.Enabled {
 			totalMirrorConcurrency += m.Concurrency
 		}
@@ -233,9 +247,9 @@ func (c *Config) GetDownloadTimeout() int {
 }
 
 func (c *Config) GetMirrorConfig(name string) *MirrorConfig {
-	for i := range c.Mirror {
-		if c.Mirror[i].Name == name {
-			return &c.Mirror[i]
+	for i := range c.Relay.Mirror {
+		if c.Relay.Mirror[i].Name == name {
+			return &c.Relay.Mirror[i]
 		}
 	}
 	return nil

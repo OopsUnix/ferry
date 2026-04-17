@@ -23,7 +23,7 @@ func ParseFlags() *AppFlags {
 	flag.StringVar(&f.ConfigPath, "config", "config.yaml", "path to configuration file")
 	flag.StringVar(&f.Domain, "domain", "", "service domain")
 	flag.StringVar(&f.ListenAddr, "listen", "", "service listen address")
-	flag.StringVar(&f.MirrorsPath, "mirrors", "./mirrors.txt", "path to mirrors.txt")
+	flag.StringVar(&f.MirrorsPath, "mirrors", "", "path to mirrors.json (URL or local path)")
 	flag.BoolVar(&f.Accelerate, "accelerate", true, "enable server-side acceleration")
 	flag.BoolVar(&f.Best, "best", true, "check mirror availability on startup")
 	flag.IntVar(&f.Workers, "workers", 6, "concurrency for initial health scan")
