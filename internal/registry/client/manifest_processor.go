@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"docker-relay-service/internal/registry/auth"
 	"docker-relay-service/internal/registry/model"
 	ulog "docker-relay-service/internal/utils"
 )
@@ -25,9 +26,9 @@ type ManifestProcessor struct {
 }
 
 // NewManifestProcessor 创建新的Manifest处理器
-func NewManifestProcessor(cacheDir string, mirrors []string) *ManifestProcessor {
+func NewManifestProcessor(cacheDir string, mirrors []string, am *auth.AuthManager) *ManifestProcessor {
 	return &ManifestProcessor{
-		client:   New(),
+		client:   NewWithAuth(am),
 		cacheDir: cacheDir,
 		mirrors:  mirrors,
 	}

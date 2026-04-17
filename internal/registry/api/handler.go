@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"strings"
 
-	"docker-relay-service/internal/config"
 	"docker-relay-service/internal/registry/client"
 	"docker-relay-service/internal/registry/model"
 	"docker-relay-service/internal/registry/service"
@@ -19,70 +18,24 @@ import (
 
 // Handler 服务处理器
 type Handler struct {
-	client         *client.Client
-	BaseURL        string
-	accel          bool
-	accConc        int
-	accPart        int64
-	tokenCache     *TokenCache
+	client    *client.Client
+	BaseURL   string
+	accel     bool
 	dockerSvc *service.DockerService
-	IsHTTPS        bool
+	IsHTTPS   bool
 }
 
-func NewHandler(c *client.Client, base string, accel bool, accConc int, accPart int64) *Handler {
-	h := &Handler{
-		client:     c,
-		BaseURL:    base,
-		accel:      accel,
-		accConc:    accConc,
-		accPart:    accPart,
-		tokenCache: NewTokenCache(),
+func NewHandler(c *client.Client, base string, accel bool, ds *service.DockerService) *Handler {
+	return &Handler{
+		client:    c,
+		BaseURL:   base,
+		accel:     accel,
+		dockerSvc: ds,
 	}
-	h.initDockerService()
-	return h
 }
 
-func (h *Handler) initDockerService() {
-	cfg := config.GetGlobalConfig()
-	var mirrors []string
-	mirrorSet := make(map[string]struct{})
-
-	if config.GlobalMirrorPool != nil {
-		for _, m := range config.GlobalMirrorPool.GetMirrors() {
-			if _, exists := mirrorSet[m]; !exists {
-				mirrors = append(mirrors, m)
-				mirrorSet[m] = struct{}{}
-			}
-		}
-	} else if h.BaseURL != "" {
-		mirrors = append(mirrors, h.BaseURL)
-	}
-
-	// 从 mirror 列表中找到 docker-registry 的特定探测配置
-	mCfg := cfg.GetMirrorConfig("docker-registry")
-	sentinel := "library/alpine:latest"
-	probeDuration := 24
-	if mCfg != nil {
-		sentinel = mCfg.SentinelImage
-		probeDuration = mCfg.InitialProbeDisabledDuration
-	}
-
-	dCfg := &service.DockerConfig{
-		MirrorURLs:                   mirrors,
-		MaxConnPerMirror:             h.accConc, // 使用 Dispatcher 传入的模块并发
-		ChunkSize:                    h.accPart, // 使用 Dispatcher 传入的分片大小 (<=0 为自适应)
-		CacheDir:                     cfg.Download.Cache.Dir,
-		CacheMaxSizeGB:               cfg.Download.Cache.MaxSizeGB,
-		CacheEnabled:                 cfg.Download.Cache.Enabled,
-		BufferSize:                   1024 * 1024,
-		SentinelImage:                sentinel,
-		InitialProbeDisabledDuration: probeDuration,
-		Engine:                       cfg.Download.Engine,
-	}
-	svc, err := service.NewDockerService(dCfg)
-	if err == nil {
-		h.dockerSvc = svc
-	}
+func (h *Handler) GetDockerService() *service.DockerService {
+	return h.dockerSvc
 }
 
 func (h *Handler) SetupRoutes() *http.ServeMux {
@@ -90,10 +43,6 @@ func (h *Handler) SetupRoutes() *http.ServeMux {
 	mux.HandleFunc("/auth", h.handleAuth)
 	mux.HandleFunc("/", h.handleV2)
 	return mux
-}
-
-func (h *Handler) GetDockerService() *service.DockerService {
-	return h.dockerSvc
 }
 
 func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
@@ -206,8 +155,14 @@ func (h *Handler) handleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cacheKey := serviceName + ":" + scope
-	if t, ok := h.tokenCache.Get(cacheKey); ok {
+	// 统一识别 Registry 标识 (目前默认为 docker.io，后续支持 ghcr.io)
+	registry := "docker.io"
+	if strings.Contains(serviceName, "ghcr.io") {
+		registry = "ghcr.io"
+	}
+
+	key := h.client.AuthManager.GetTokenKey(registry, serviceName, scope)
+	if t, ok := h.client.AuthManager.GetCachedToken(key); ok {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"token": t, "access_token": t, "expires_in": 3600})
 		return
@@ -222,7 +177,6 @@ func (h *Handler) handleAuth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if token != "" {
-		h.tokenCache.Set(cacheKey, token, scope, 3600)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"token": token, "access_token": token, "expires_in": 3600})
 		return

@@ -16,6 +16,7 @@ import (
 	"docker-relay-service/internal/config"
 	"docker-relay-service/internal/engine/core"
 	"docker-relay-service/internal/engine/scheduler"
+	"docker-relay-service/internal/registry/auth"
 	"docker-relay-service/internal/registry/client"
 	"docker-relay-service/internal/registry/model"
 	ulog "docker-relay-service/internal/utils"
@@ -49,8 +50,12 @@ func NewDockerService(cfg *DockerConfig) (*DockerService, error) {
 		cfg.CacheDir = "./cache"
 	}
 
-	cp := NewMirrorConnectionPool(cfg.MirrorURLs, cfg.MaxConnPerMirror)
-	mp := client.NewManifestProcessor(cfg.CacheDir, cfg.MirrorURLs)
+	// 创建全局共享的认证管理器，使用独立的基础客户端
+	authClient := &http.Client{Timeout: 30 * time.Second}
+	am := auth.NewAuthManager(authClient)
+
+	cp := NewMirrorConnectionPool(cfg.MirrorURLs, cfg.MaxConnPerMirror, am)
+	mp := client.NewManifestProcessor(cfg.CacheDir, cfg.MirrorURLs, am)
 
 	// 初始化通用引擎，使用 docker 子目录进行模块化隔离
 	dockerCacheDir := filepath.Join(cfg.CacheDir, "docker")
@@ -94,7 +99,6 @@ func (ds *DockerService) GetEngineStats() map[string]interface{} {
 	return nil
 }
 
-
 // AnalyzeImageInventory 触发清单分析
 func (ds *DockerService) AnalyzeImageInventory(ctx context.Context, repository, tag string) {
 	ds.manifestProcessor.ProcessImageRequest(ctx, repository, tag)
@@ -103,12 +107,9 @@ func (ds *DockerService) AnalyzeImageInventory(ctx context.Context, repository, 
 // InitialProbe 初始采样探测并为引擎注入长期信誉
 func (ds *DockerService) InitialProbe(ctx context.Context) {
 	sentinel := ds.config.SentinelImage
-	if sentinel == "" {
-		sentinel = "library/alpine:latest"
-	}
 	ulog.Infof("🚀 正在启动镜源采样探测 (哨兵镜像: %s)...", sentinel)
 
-	// 1. 获取清单
+	// 0. Token 预热：在探测前先获取主镜源的 Token，这样后续探测可以复用
 	repo := sentinel
 	tag := "latest"
 	if parts := strings.Split(sentinel, ":"); len(parts) > 1 {
@@ -118,6 +119,16 @@ func (ds *DockerService) InitialProbe(ctx context.Context) {
 		repo = "library/" + repo
 	}
 
+	scope := "repository:" + repo + ":pull"
+	mainRegistry := "https://registry-1.docker.io"
+	if len(ds.config.MirrorURLs) > 0 {
+		mainRegistry = ds.config.MirrorURLs[0]
+	}
+	if _, err := ds.manifestProcessor.GetClient().EnsureToken(ctx, mainRegistry, repo, scope); err != nil {
+		ulog.Warnf("Token 预热失败 (不影响后续流程): %v", err)
+	}
+
+	// 1. 获取清单
 	manifestInfo, err := ds.manifestProcessor.ProcessImageRequest(ctx, repo, tag)
 	if err != nil || len(manifestInfo.Blobs) == 0 {
 		ulog.Warnf("探测预处理失败: 无法获取清单 (%v)", err)
@@ -181,11 +192,11 @@ func (ds *DockerService) InitialProbe(ctx context.Context) {
 
 			// 使用标准化客户端执行 Range 请求
 			resp, err := c.GetBlobRange(ctx, mirror, repo, probeBlob.Digest, 0, probeSize-1)
-			
+
 			// 能力判定与归因
 			if err == nil {
 				defer resp.Body.Close()
-				
+
 				if resp.StatusCode == http.StatusPartialContent {
 					// 1. 标准分片支持
 					n, err := io.CopyN(io.Discard, resp.Body, probeSize)

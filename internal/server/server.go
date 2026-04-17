@@ -138,9 +138,9 @@ func LogRequests(next http.Handler) http.Handler {
 		if ip == "" {
 			ip = r.RemoteAddr
 		}
-		
+
 		// 输出请求日志
-		ulog.Infof("[%s] %s %s", ip, r.Method, path)
+		ulog.Infof("[%s] %s %s", ip, r.Method, r.RequestURI)
 
 		next.ServeHTTP(w, r)
 	})

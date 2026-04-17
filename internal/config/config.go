@@ -233,9 +233,9 @@ func (c *Config) GetDownloadTimeout() int {
 }
 
 func (c *Config) GetMirrorConfig(name string) *MirrorConfig {
-	for _, m := range c.Mirror {
-		if m.Name == name {
-			return &m
+	for i := range c.Mirror {
+		if c.Mirror[i].Name == name {
+			return &c.Mirror[i]
 		}
 	}
 	return nil

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"docker-relay-service/internal/registry/auth"
 	"docker-relay-service/internal/registry/client"
 )
 
@@ -14,20 +15,22 @@ import (
 type MirrorConnectionPool struct {
 	clients      map[string]*client.Client // 镜源 URL -> 优化后的客户端
 	maxPerMirror int                       // 每个镜源的最大并发连接数
+	authMgr      *auth.AuthManager         // 共享认证管理器
 	mu           sync.RWMutex              // 保护 clients 映射
 }
 
 // NewMirrorConnectionPool 创建镜源连接管理器
-func NewMirrorConnectionPool(mirrors []string, maxConnections int) *MirrorConnectionPool {
+func NewMirrorConnectionPool(mirrors []string, maxConnections int, am *auth.AuthManager) *MirrorConnectionPool {
 	mcp := &MirrorConnectionPool{
 		clients:      make(map[string]*client.Client),
 		maxPerMirror: maxConnections,
+		authMgr:      am,
 	}
 
 	for _, mirror := range mirrors {
 		// 为每个镜源创建一个经过深度优化的并发安全客户端
 		// 内部 Transport 会自动管理该镜源的 TCP 连接池
-		c := client.NewOptimized(30*time.Second, maxConnections*2)
+		c := client.NewOptimized(30*time.Second, maxConnections*2, am)
 		mcp.clients[mirror] = c
 	}
 
@@ -48,7 +51,7 @@ func (mcp *MirrorConnectionPool) GetClient(mirrorURL string) (*client.Client, er
 		if c, exists = mcp.clients[mirrorURL]; exists {
 			return c, nil
 		}
-		c = client.NewOptimized(30*time.Second, mcp.maxPerMirror*2)
+		c = client.NewOptimized(30*time.Second, mcp.maxPerMirror*2, mcp.authMgr)
 		mcp.clients[mirrorURL] = c
 	}
 

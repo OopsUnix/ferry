@@ -5,7 +5,6 @@ package client
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,17 +15,23 @@ import (
 	"time"
 
 	"docker-relay-service/internal/config"
+	"docker-relay-service/internal/registry/auth"
 	"docker-relay-service/internal/registry/model"
 )
 
 type Client struct {
-	http   *http.Client
-	mu     sync.Mutex
-	tokens map[string]tokenEntry
+	http        *http.Client
+	mu          sync.Mutex
+	AuthManager *auth.AuthManager
 }
 
 // New 创建一个针对镜像仓库调用优化的HTTP客户端
 func New() *Client {
+	return NewWithAuth(nil)
+}
+
+// NewWithAuth 创建一个带有指定认证管理器的客户端
+func NewWithAuth(am *auth.AuthManager) *Client {
 	tr := &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
 		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
@@ -43,7 +48,16 @@ func New() *Client {
 		timeout = time.Duration(config.GetDownloadTimeout()) * time.Second
 	}
 
-	return &Client{http: &http.Client{Transport: tr, Timeout: timeout}, tokens: make(map[string]tokenEntry)}
+	httpClient := &http.Client{Transport: tr, Timeout: timeout}
+	
+	if am == nil {
+		am = auth.NewAuthManager(httpClient)
+	}
+
+	return &Client{
+		http:        httpClient,
+		AuthManager: am,
+	}
 }
 
 // Do 使用优化的客户端执行通用HTTP请求
@@ -227,15 +241,6 @@ func (c *Client) EnsureToken(ctx context.Context, base, repo, scope string) (str
 	return "", nil
 }
 
-type tokenEntry struct {
-	token  string
-	expiry time.Time
-}
-
-func (c *Client) tokenKey(realm, service, scope string) string {
-	return realm + "|" + service + "|" + scope
-}
-
 // TokenFromWwwAuthenticate 解析WWW-Authenticate头并获取Bearer token
 func (c *Client) TokenFromWwwAuthenticate(ctx context.Context, hdr string, repo string) (string, error) {
 	return c.FetchTokenWithOverride(ctx, hdr, repo, "")
@@ -243,13 +248,7 @@ func (c *Client) TokenFromWwwAuthenticate(ctx context.Context, hdr string, repo 
 
 // FetchTokenWithOverride 解析WWW-Authenticate头并获取Token，支持显式指定的 scope
 func (c *Client) FetchTokenWithOverride(ctx context.Context, hdr string, repo string, overrideScope string) (string, error) {
-	if hdr == "" {
-		return "", errors.New("missing Www-Authenticate")
-	}
-	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(hdr)), "bearer ") {
-		return "", fmt.Errorf("unsupported auth scheme: %s", hdr)
-	}
-	params := parseAuthParams(hdr[len("Bearer "):])
+	params := auth.ParseWwwAuthenticate(hdr)
 	realm := params["realm"]
 	service := params["service"]
 	scope := params["scope"]
@@ -264,57 +263,30 @@ func (c *Client) FetchTokenWithOverride(ctx context.Context, hdr string, repo st
 	if realm == "" || service == "" || scope == "" {
 		return "", fmt.Errorf("incomplete auth params: realm=%q service=%q scope=%q", realm, service, scope)
 	}
-	key := c.tokenKey(realm, service, scope)
-	c.mu.Lock()
-	if ent, ok := c.tokens[key]; ok {
-		if time.Until(ent.expiry) > 60*time.Second {
-			tok := ent.token
-			c.mu.Unlock()
-			return tok, nil
-		}
+
+	// 识别 Registry 域名，用于缓存 Key
+	registry := GetRegistryFromURL(realm)
+	if registry == "" {
+		registry = service
 	}
-	c.mu.Unlock()
-	q := url.Values{}
-	q.Set("service", service)
-	q.Set("scope", scope)
-	u, _ := url.Parse(realm)
-	u.RawQuery = q.Encode()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	resp, err := c.http.Do(req)
+
+	return c.AuthManager.FetchToken(ctx, registry, realm, service, scope)
+}
+
+// GetRegistryFromURL 从 URL 中提取 Registry 域名 (例如 auth.docker.io -> docker.io)
+func GetRegistryFromURL(u string) string {
+	parsed, err := url.Parse(u)
 	if err != nil {
-		return "", err
+		return ""
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return "", fmt.Errorf("token request failed: %d %s", resp.StatusCode, string(b))
+	host := parsed.Hostname()
+	if strings.Contains(host, "docker.io") {
+		return "docker.io"
 	}
-	var tok struct {
-		Token       string `json:"token"`
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int    `json:"expires_in"`
-		IssuedAt    string `json:"issued_at"`
+	if strings.Contains(host, "ghcr.io") {
+		return "ghcr.io"
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&tok); err != nil {
-		return "", err
-	}
-	token := tok.Token
-	if token == "" {
-		token = tok.AccessToken
-	}
-	if token == "" {
-		return "", errors.New("no token in response")
-	}
-	expiry := time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second)
-	if tok.IssuedAt != "" {
-		if t, err := time.Parse(time.RFC3339, tok.IssuedAt); err == nil && tok.ExpiresIn > 0 {
-			expiry = t.Add(time.Duration(tok.ExpiresIn) * time.Second)
-		}
-	}
-	c.mu.Lock()
-	c.tokens[key] = tokenEntry{token: token, expiry: expiry}
-	c.mu.Unlock()
-	return token, nil
+	return host
 }
 
 func (c *Client) GetBlobRange(ctx context.Context, base, repo, digest string, start, end int64) (*http.Response, error) {
@@ -351,27 +323,8 @@ func (c *Client) GetBlobRange(ctx context.Context, base, repo, digest string, st
 	return resp, nil
 }
 
-func parseAuthParams(s string) map[string]string {
-	out := map[string]string{}
-	parts := strings.Split(s, ",")
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		kv := strings.SplitN(p, "=", 2)
-		if len(kv) != 2 {
-			continue
-		}
-		key := strings.TrimSpace(kv[0])
-		val := strings.Trim(strings.TrimSpace(kv[1]), "\"")
-		out[strings.ToLower(key)] = val
-	}
-	return out
-}
-
 // NewOptimized 创建一个针对高并发、多镜源场景深度优化的HTTP客户端
-func NewOptimized(timeout time.Duration, maxIdleConnsPerHost int) *Client {
+func NewOptimized(timeout time.Duration, maxIdleConnsPerHost int, am *auth.AuthManager) *Client {
 	tr := &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
 		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
@@ -384,10 +337,19 @@ func NewOptimized(timeout time.Duration, maxIdleConnsPerHost int) *Client {
 		WriteBufferSize:     64 * 1024,           // 增大缓冲区
 		ReadBufferSize:      64 * 1024,
 	}
-	return &Client{http: &http.Client{Transport: tr, Timeout: timeout}, tokens: make(map[string]tokenEntry)}
+	httpClient := &http.Client{Transport: tr, Timeout: timeout}
+	
+	if am == nil {
+		am = auth.NewAuthManager(httpClient)
+	}
+
+	return &Client{
+		http:        httpClient,
+		AuthManager: am,
+	}
 }
 
 // NewWithTimeout 创建具有自定义超时时间的客户端 (保持兼容性)
 func NewWithTimeout(timeout time.Duration) *Client {
-	return NewOptimized(timeout, 10)
+	return NewOptimized(timeout, 10, nil)
 }

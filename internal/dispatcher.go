@@ -2,6 +2,7 @@ package internal
 
 import (
 	"context"
+	"docker-relay-service/internal/registry/service"
 	"net/http"
 	"time"
 
@@ -21,7 +22,7 @@ type CoreDispatcher struct {
 // NewCoreDispatcher 创建一个新的核心调度器
 func NewCoreDispatcher(cfg *config.Config) *CoreDispatcher {
 	return &CoreDispatcher{
-		Cfg:   cfg,
+		Cfg: cfg,
 	}
 }
 
@@ -30,7 +31,7 @@ func (c *CoreDispatcher) Init(mirrorsPath string, accelerate bool, isHTTPS bool,
 	// 1. 获取 Docker 镜像模块配置
 	mCfg := c.Cfg.GetMirrorConfig("docker-registry")
 	dockerEnabled := mCfg != nil && mCfg.Enabled
-	
+
 	// 如果用户通过命令行强制关闭加速，则覆盖配置
 	effectiveAccelerate := accelerate && dockerEnabled
 
@@ -46,32 +47,44 @@ func (c *CoreDispatcher) Init(mirrorsPath string, accelerate bool, isHTTPS bool,
 		mirrors = []string{"https://registry-1.docker.io"}
 	}
 
-	// 4. 实例化 Registry 接入层
-	regClient := client.NewWithTimeout(30 * time.Second)
-	
-	// 提取模块特定并发与分片大小
-	modConcurrency := 20
-	var modChunkSize int64 = 0 // 默认自适应
+	// 4. 初始化 Docker 业务服务 (模块化配置)
+	var ds *service.DockerService
 	if mCfg != nil {
-		modConcurrency = mCfg.Concurrency
-		modChunkSize = mCfg.ChunkSize
+		dCfg := &service.DockerConfig{
+			MirrorURLs:                   mirrors,
+			MaxConnPerMirror:             mCfg.Concurrency,
+			ChunkSize:                    mCfg.ChunkSize,
+			CacheDir:                     c.Cfg.Download.Cache.Dir,
+			CacheMaxSizeGB:               c.Cfg.Download.Cache.MaxSizeGB,
+			CacheEnabled:                 c.Cfg.Download.Cache.Enabled,
+			BufferSize:                   1024 * 1024,
+			SentinelImage:                mCfg.SentinelImage,
+			InitialProbeDisabledDuration: mCfg.InitialProbeDisabledDuration,
+			Engine:                       c.Cfg.Download.Engine,
+		}
+		var err error
+		ds, err = service.NewDockerService(dCfg)
+		if err != nil {
+			// 如果初始化失败，继续运行，但加速功能不可用
+		}
 	}
 
-	// 注意：NewHandler 内部会自动从 GlobalMirrorPool 加载全量镜源
+	// 5. 实例化 Registry 接入层
+	regClient := client.NewWithTimeout(30 * time.Second)
+
 	c.RegistryHandler = api.NewHandler(
 		regClient,
 		mirrors[0], // 第一个作为主 BaseURL
 		effectiveAccelerate,
-		modConcurrency,
-		modChunkSize,
+		ds,
 	)
 	c.RegistryHandler.IsHTTPS = isHTTPS
 
-	// 5. 初始化全局管理模块 Admin
+	// 6. 初始化全局管理模块 Admin
 	c.AdminHandler = server.NewAdminHandler(
 		mirrors[0],
 		listenAddr,
-		c.RegistryHandler.GetDockerService(),
+		ds,
 	)
 
 	return nil
