@@ -49,7 +49,7 @@
 #### 1. 启动服务
 ```bash
 cd /home/oops/Desktop/vscode/hubps
-./hubps --listen :5443 --admin :5003 --mirrors mirrors.txt
+./hubps --listen :5443 --admin :5003 --mirrors mirrors.json
 ```
 
 #### 2. 配置Docker使用代理

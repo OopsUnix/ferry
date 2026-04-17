@@ -57,6 +57,7 @@ func (c *CoreDispatcher) Init(mirrorsPath string, accelerate bool, isHTTPS bool,
 	var ds *service.DockerService
 	if mCfg != nil {
 		dCfg := &service.DockerConfig{
+			Registry:                     "docker.io", // 目前固定为 docker.io
 			MirrorURLs:                   mirrors,
 			MaxConnPerMirror:             mCfg.Concurrency,
 			ChunkSize:                    mCfg.ChunkSize,

@@ -22,7 +22,7 @@ import (
 	ulog "docker-relay-service/internal/utils"
 )
 
-// DockerService 多镜源下载服务（针对 Docker Hub）
+// DockerService 多镜源下载服务（针对 Docker Hub 等）
 type DockerService struct {
 	manifestProcessor *client.ManifestProcessor
 	connectionPool    *MirrorConnectionPool
@@ -33,6 +33,7 @@ type DockerService struct {
 }
 
 type DockerConfig struct {
+	Registry                     string              `json:"registry"`
 	MirrorURLs                   []string            `json:"mirror_urls"`
 	MaxConnPerMirror             int                 `json:"max_conn_per_mirror"`
 	ChunkSize                    int64               `json:"chunk_size"`
@@ -57,8 +58,9 @@ func NewDockerService(cfg *DockerConfig) (*DockerService, error) {
 	cp := NewMirrorConnectionPool(cfg.MirrorURLs, cfg.MaxConnPerMirror, am)
 	mp := client.NewManifestProcessor(cfg.CacheDir, cfg.MirrorURLs, am)
 
-	// 初始化通用引擎，使用 docker 子目录进行模块化隔离
-	dockerCacheDir := filepath.Join(cfg.CacheDir, "docker")
+	// 初始化通用引擎，使用子目录进行模块化隔离
+	storageSubDir := strings.ReplaceAll(cfg.Registry, ".", "_")
+	dockerCacheDir := filepath.Join(cfg.CacheDir, storageSubDir)
 	engine, err := core.NewDownloadEngine(dockerCacheDir, cfg.CacheMaxSizeGB*1024, cfg.Engine)
 	if err != nil {
 		return nil, fmt.Errorf("failed to init download engine: %w", err)
@@ -107,9 +109,9 @@ func (ds *DockerService) AnalyzeImageInventory(ctx context.Context, repository, 
 // InitialProbe 初始采样探测并为引擎注入长期信誉
 func (ds *DockerService) InitialProbe(ctx context.Context) {
 	sentinel := ds.config.SentinelImage
-	ulog.Infof("🚀 正在启动镜源采样探测 (哨兵镜像: %s)...", sentinel)
+	ulog.Infof("🚀 正在启动镜源采样探测 (Registry: %s, 哨兵镜像: %s)...", ds.config.Registry, sentinel)
 
-	// 0. Token 预热：在探测前先获取主镜源的 Token，这样后续探测可以复用
+	// 0. Token 预热
 	repo := sentinel
 	tag := "latest"
 	if parts := strings.Split(sentinel, ":"); len(parts) > 1 {
@@ -120,18 +122,24 @@ func (ds *DockerService) InitialProbe(ctx context.Context) {
 	}
 
 	scope := "repository:" + repo + ":pull"
-	mainRegistry := "https://registry-1.docker.io"
-	if len(ds.config.MirrorURLs) > 0 {
-		mainRegistry = ds.config.MirrorURLs[0]
+
+	// 动态确定主 Registry 地址 (用于 Token 获取)
+	mainRegistry := "https://" + ds.config.Registry
+	if ds.config.Registry == "docker.io" {
+		mainRegistry = "https://registry-1.docker.io"
 	}
+
+	ulog.Infof("正在预热 %s Token: %s", ds.config.Registry, scope)
 	if _, err := ds.manifestProcessor.GetClient().EnsureToken(ctx, mainRegistry, repo, scope); err != nil {
 		ulog.Warnf("Token 预热失败 (不影响后续流程): %v", err)
+	} else {
+		ulog.Infof("✅ Token 预热成功")
 	}
 
 	// 1. 获取清单
 	manifestInfo, err := ds.manifestProcessor.ProcessImageRequest(ctx, repo, tag)
 	if err != nil || len(manifestInfo.Blobs) == 0 {
-		ulog.Warnf("探测预处理失败: 无法获取清单 (%v)", err)
+		ulog.Warnf("%s 探测预处理失败: 无法获取清单 (%v)", ds.config.Registry, err)
 		return
 	}
 
@@ -262,9 +270,9 @@ func (ds *DockerService) InitialProbe(ctx context.Context) {
 
 	// 格式化树状日志输出
 	var sb strings.Builder
-	sb.WriteString("Docker 镜像源初始权重画像探测完成：\n")
-	sb.WriteString(fmt.Sprintf("🗃️ docker.io (总数: %d, 可用: %d, 受限: %d, 失败: %d)\n",
-		totalCount, successCount, limitedCount, failCount))
+	sb.WriteString(fmt.Sprintf("%s 镜源初始权重画像探测完成：\n", ds.config.Registry))
+	sb.WriteString(fmt.Sprintf("🗃️ %s (总数: %d, 可用: %d, 受限: %d, 失败: %d)\n",
+		ds.config.Registry, totalCount, successCount, limitedCount, failCount))
 
 	for i, res := range results {
 		connector := "├──"

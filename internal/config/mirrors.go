@@ -46,7 +46,7 @@ func InitMirrorPool(cfg RelayBlock) error {
 			source:   source,
 			isRemote: strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://"),
 		}
-		
+
 		err = GlobalMirrorPool.Load()
 		if err == nil {
 			go GlobalMirrorPool.StartUpdateLoop()
@@ -86,7 +86,7 @@ func (mp *MirrorPool) LoadFromFile() error {
 // LoadFromRemote 从远端 URL 加载镜源
 func (mp *MirrorPool) LoadFromRemote() error {
 	ulog.Infof("正在从远端获取最新镜像源: %s", mp.source)
-	
+
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Get(mp.source)
 	if err != nil {
@@ -110,7 +110,6 @@ func (mp *MirrorPool) LoadFromRemote() error {
 func (mp *MirrorPool) updateFromJSON(data []byte) error {
 	var newMirrors map[string][]string
 	if err := json.Unmarshal(data, &newMirrors); err != nil {
-		// 尝试兼容旧的 txt 格式 (如果内容不像 JSON)
 		if !strings.HasPrefix(strings.TrimSpace(string(data)), "{") {
 			ulog.Infof("尝试按旧版文本格式解析镜源...")
 			return mp.updateFromText(data)
@@ -121,15 +120,38 @@ func (mp *MirrorPool) updateFromJSON(data []byte) error {
 	mp.mu.Lock()
 	defer mp.mu.Unlock()
 
+	var details []string
 	totalCount := 0
 	for reg, urls := range newMirrors {
-		uniqueURLs := deduplicate(urls)
+		uniqueURLs := make([]string, 0, len(urls))
+		seen := make(map[string]struct{})
+		dupCount := 0
+
+		for _, u := range urls {
+			u = strings.TrimRight(strings.TrimSpace(u), "/")
+			if u == "" {
+				continue
+			}
+			if _, exists := seen[u]; exists {
+				dupCount++
+				continue
+			}
+			seen[u] = struct{}{}
+			uniqueURLs = append(uniqueURLs, u)
+		}
+
 		mp.mirrors[reg] = uniqueURLs
 		totalCount += len(uniqueURLs)
+
+		msg := fmt.Sprintf("%s: %d", reg, len(uniqueURLs))
+		if dupCount > 0 {
+			msg += fmt.Sprintf(" (跳过 %d 个重复项)", dupCount)
+		}
+		details = append(details, msg)
 	}
-	
+
 	mp.lastCheck = time.Now()
-	ulog.Infof("✅ 镜像源已更新 (共加载 %d 个 Registry, %d 个地址)", len(mp.mirrors), totalCount)
+	ulog.Infof("镜像源已更新 (共加载 %d 个 Registry, %d 个地址)", len(mp.mirrors), totalCount)
 	return nil
 }
 
@@ -146,7 +168,7 @@ func (mp *MirrorPool) updateFromText(data []byte) error {
 			urls = append(urls, line)
 		}
 	}
-	
+
 	mp.mu.Lock()
 	defer mp.mu.Unlock()
 	mp.mirrors["docker.io"] = deduplicate(urls)
@@ -178,7 +200,7 @@ func (mp *MirrorPool) StartUpdateLoop() {
 		if interval <= 0 {
 			interval = 72 * time.Hour
 		}
-		
+
 		ticker := time.NewTicker(interval)
 		ulog.Infof("已启动远端镜源定时更新 (间隔: %v)", interval)
 		for range ticker.C {
@@ -241,7 +263,7 @@ func (mp *MirrorPool) GetMirrors(registry ...string) []string {
 func (mp *MirrorPool) GetAllRegistries() []string {
 	mp.mu.RLock()
 	defer mp.mu.RUnlock()
-	
+
 	regs := make([]string, 0, len(mp.mirrors))
 	for r := range mp.mirrors {
 		regs = append(regs, r)
