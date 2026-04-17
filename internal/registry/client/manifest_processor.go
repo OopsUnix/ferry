@@ -41,16 +41,20 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 ) (*model.ImageManifestInfo, error) {
 	var body []byte
 	var contentType string
-	var err error
+	var errDetails []string
 
 	for _, mirror := range mp.mirrors {
 		resp, ctype, getErr := mp.client.GetManifest(ctx, mirror, repo, tag)
 		if getErr != nil {
+			errDetails = append(errDetails, fmt.Sprintf("%s: %v", mirror, getErr))
 			continue
 		}
-		body, err = io.ReadAll(resp.Body)
+
+		var readErr error
+		body, readErr = io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if err != nil {
+		if readErr != nil {
+			errDetails = append(errDetails, fmt.Sprintf("%s: read body failed: %v", mirror, readErr))
 			continue
 		}
 		contentType = ctype
@@ -58,7 +62,10 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 	}
 
 	if body == nil {
-		return nil, fmt.Errorf("无法获取清单: %v", err)
+		if len(errDetails) > 0 {
+			return nil, fmt.Errorf("所有镜像源均无法获取清单: %s", strings.Join(errDetails, "; "))
+		}
+		return nil, fmt.Errorf("无法获取清单: 未找到可用镜像源")
 	}
 
 	// 处理索引 (Index)
@@ -67,7 +74,7 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 	}
 
 	// 处理单清单 (Manifest)
-	return mp.handleSingleManifest(body, repo, tag)
+	return mp.handleSingleManifest(ctx, body, repo, tag)
 }
 
 // handleManifestIndex 处理多架构索引展示
@@ -79,7 +86,7 @@ func (mp *ManifestProcessor) handleManifestIndex(ctx context.Context, body []byt
 
 	var b strings.Builder
 	b.WriteString("镜像索引：\n")
-	b.WriteString(fmt.Sprintf("📦 %s:%s (%d Index)\n", repo, tag, len(index.Manifests)))
+	b.WriteString(fmt.Sprintf("🏷️ %s:%s (%d Index)\n", repo, tag, len(index.Manifests)))
 
 	for i, d := range index.Manifests {
 		prefix := "├──"
@@ -112,20 +119,50 @@ func (mp *ManifestProcessor) handleManifestIndex(ctx context.Context, body []byt
 }
 
 // handleSingleManifest 处理单架构层清单展示
-func (mp *ManifestProcessor) handleSingleManifest(body []byte, repo, tag string) (*model.ImageManifestInfo, error) {
+func (mp *ManifestProcessor) handleSingleManifest(ctx context.Context, body []byte, repo, tag string) (*model.ImageManifestInfo, error) {
 	manifest, err := model.DecodeManifest(body)
 	if err != nil {
 		return nil, err
 	}
 
 	blobs := make([]model.BlobInfo, len(manifest.Layers))
-	var totalSize, cachedSize int64
 
+	// 并发补全缺失的大小信息 (Schema 1 镜像通常没有 size)
+	var wg sync.WaitGroup
+	missingCount := 0
+	for i := range manifest.Layers {
+		if manifest.Layers[i].Size > 0 {
+			continue
+		}
+		missingCount++
+
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			// 尝试从第一个可用的镜像源获取大小
+			for _, mirror := range mp.mirrors {
+				resp, err := mp.client.HeadBlob(ctx, mirror, repo, manifest.Layers[idx].Digest)
+				if err == nil && resp.StatusCode == 200 {
+					manifest.Layers[idx].Size = resp.ContentLength
+					resp.Body.Close()
+					break
+				}
+				if resp != nil {
+					resp.Body.Close()
+				}
+			}
+		}(i)
+	}
+	if missingCount > 0 {
+		ulog.Debugf("[%s] 清单缺失 %d 个层的大小信息，正在尝试通过 HEAD 补全...", repo, missingCount)
+		wg.Wait()
+	}
+
+	var totalSize, cachedSize int64
 	for i, layer := range manifest.Layers {
 		cachePath := ulog.GetSafeCachePath(mp.cacheDir, layer.Digest)
 		exists := mp.checkCacheExists(cachePath, layer.Size)
 		if exists {
-
 			cachedSize += layer.Size
 		}
 		totalSize += layer.Size
@@ -141,8 +178,8 @@ func (mp *ManifestProcessor) handleSingleManifest(body []byte, repo, tag string)
 	}
 
 	var b strings.Builder
-	b.WriteString("镜像层清单：\n")
-	b.WriteString(fmt.Sprintf("📂 %s:%s (%d layers, %s, %.1f%% cache hit)\n",
+	b.WriteString("镜像清单：\n")
+	b.WriteString(fmt.Sprintf("📦 %s:%s (%d layers, %s, %.1f%% cache hit)\n",
 		repo, tag, len(manifest.Layers), ulog.FormatBytes(totalSize), hitRate))
 
 	for i, blob := range blobs {
@@ -165,7 +202,9 @@ func (mp *ManifestProcessor) handleSingleManifest(body []byte, repo, tag string)
 		b.WriteString(fmt.Sprintf("%s [%02d] %-5s %7s %-3s %s\n",
 			prefix, blob.Index, status, valStr, unitStr, blob.Digest))
 	}
+
 	ulog.Debug(b.String())
+
 	return &model.ImageManifestInfo{
 		Repository: repo, Tag: tag, Blobs: blobs,
 		TotalSize: totalSize, CachedSize: cachedSize,

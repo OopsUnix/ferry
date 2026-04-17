@@ -19,19 +19,24 @@ type DockerResourceProvider struct {
 	connectionPool *MirrorConnectionPool
 	mirrors        []string
 	repository     string // 每个资源通常关联一个 repository
+	registry       string // 所属 Registry 域名 (如 docker.io, ghcr.io)
 }
 
-func NewDockerResourceProvider(c *client.Client, cp *MirrorConnectionPool, mirrors []string, repo string) *DockerResourceProvider {
+func NewDockerResourceProvider(c *client.Client, cp *MirrorConnectionPool, mirrors []string, repo string, registry string) *DockerResourceProvider {
 	return &DockerResourceProvider{
 		client:         c,
 		connectionPool: cp,
 		mirrors:        mirrors,
 		repository:     repo,
+		registry:       registry,
 	}
 }
 
 // GetModule 返回模块名称
 func (p *DockerResourceProvider) GetModule() string {
+	if p.registry != "" {
+		return p.registry
+	}
 	return "docker"
 }
 

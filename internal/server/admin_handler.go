@@ -12,16 +12,16 @@ import (
 
 // AdminHandler 管理端处理器
 type AdminHandler struct {
-	baseMirror string
-	listenAddr string
-	dockerSvc  *service.DockerService
+	baseMirror     string
+	listenAddr     string
+	dockerServices map[string]*service.DockerService
 }
 
-func NewAdminHandler(base, listenAddr string, dockerSvc *service.DockerService) *AdminHandler {
+func NewAdminHandler(base, listenAddr string, dockerServices map[string]*service.DockerService) *AdminHandler {
 	return &AdminHandler{
-		baseMirror: base,
-		listenAddr: listenAddr,
-		dockerSvc:  dockerSvc,
+		baseMirror:     base,
+		listenAddr:     listenAddr,
+		dockerServices: dockerServices,
 	}
 }
 
@@ -54,26 +54,79 @@ func (h *AdminHandler) handleStats(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
 	response := make(map[string]interface{})
+	allModules := make(map[string]interface{})
 
-	// 1. 注入通用并发下载引擎的详细统计
-	if h.dockerSvc != nil {
-		engineStats := h.dockerSvc.GetEngineStats()
-		if engineStats != nil {
-			// 提取模块信息
-			if modules, ok := engineStats["modules"]; ok {
-				response["modules"] = modules
+	var totalActiveWorkers int
+	var totalCurrentSpeed float64
+	var totalBytes int64
+	var totalGlobalCurrentSpeed float64
+	var totalGlobalBytes int64
+
+	// 1. 遍历并注入所有并发下载引擎的详细统计
+	for _, svc := range h.dockerServices {
+		if svc == nil {
+			continue
+		}
+		engineStats := svc.GetEngineStats()
+		if engineStats == nil {
+			continue
+		}
+
+		// 提取并合并模块信息 (使用追加模式避免覆盖)
+		if modules, ok := engineStats["modules"].(map[string][]map[string]interface{}); ok {
+			for name, mod := range modules {
+				if existing, exists := allModules[name].([]map[string]interface{}); exists {
+					allModules[name] = append(existing, mod...)
+				} else {
+					allModules[name] = mod
+				}
+			}
+		}
+
+		// 累加并提取全局统计指标
+		if total, ok := engineStats["total"].(map[string]interface{}); ok {
+			if v, ok := total["active_workers"].(int32); ok {
+				totalActiveWorkers += int(v)
+			} else if v, ok := total["active_workers"].(int); ok {
+				totalActiveWorkers += v
+			} else if v, ok := total["active_workers"].(float64); ok {
+				totalActiveWorkers += int(v)
+			}
+			
+			if v, ok := total["current_speed"].(int64); ok {
+				totalCurrentSpeed += float64(v)
+			} else if v, ok := total["current_speed"].(float64); ok {
+				totalCurrentSpeed += v
 			}
 
-			// 提取并平铺全局统计指标
-			if total, ok := engineStats["total"].(map[string]interface{}); ok {
-				response["active_workers"] = total["active_workers"]
-				response["current_speed"] = total["current_speed"]
-				response["total_bytes"] = total["total_bytes"]
-				response["global_current_speed"] = total["global_current_speed"]
-				response["global_total_bytes"] = total["global_total_bytes"]
+			if v, ok := total["total_bytes"].(int64); ok {
+				totalBytes += v
+			} else if v, ok := total["total_bytes"].(float64); ok {
+				totalBytes += int64(v)
+			}
+			
+			// 全局统计（如果多个 Service 共享一个全局 Engine，累加可能有误，但目前设计是独立的）
+			// 这里我们取最大值作为全局趋势参考，或者取其中一个，因为 global 是所有引擎共享的
+			if v, ok := total["global_current_speed"].(int64); ok {
+				if float64(v) > totalGlobalCurrentSpeed { totalGlobalCurrentSpeed = float64(v) }
+			} else if v, ok := total["global_current_speed"].(float64); ok {
+				if v > totalGlobalCurrentSpeed { totalGlobalCurrentSpeed = v }
+			}
+
+			if v, ok := total["global_total_bytes"].(int64); ok {
+				if v > totalGlobalBytes { totalGlobalBytes = v }
+			} else if v, ok := total["global_total_bytes"].(float64); ok {
+				if int64(v) > totalGlobalBytes { totalGlobalBytes = int64(v) }
 			}
 		}
 	}
+
+	response["modules"] = allModules
+	response["active_workers"] = totalActiveWorkers
+	response["current_speed"] = totalCurrentSpeed
+	response["total_bytes"] = totalBytes
+	response["global_current_speed"] = totalGlobalCurrentSpeed
+	response["global_total_bytes"] = totalGlobalBytes
 
 	// 2. 补全基础字段
 	response["timestamp"] = time.Now().Format(time.RFC3339)

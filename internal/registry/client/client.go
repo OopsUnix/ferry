@@ -60,9 +60,39 @@ func NewWithAuth(am *auth.AuthManager) *Client {
 	}
 }
 
+const (
+	DefaultUserAgent = "docker/24.0.7 go/go1.21.5 git-commit/afdd53b kernel/5.15.0-91-generic os/linux arch/amd64"
+)
+
 // Do 使用优化的客户端执行通用HTTP请求
 func (c *Client) Do(req *http.Request) (*http.Response, error) {
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", DefaultUserAgent)
+	}
 	return c.http.Do(req)
+}
+
+// DoWithAuth 执行请求并处理上游的 401 认证挑战，实现认证终结。
+func (c *Client) DoWithAuth(ctx context.Context, req *http.Request, repo string) (*http.Response, error) {
+	resp, err := c.Do(req)
+	if err != nil {
+		return nil, err
+	}
+
+	// 仅对 HEAD 和 GET 请求进行透明认证重试
+	if resp.StatusCode == http.StatusUnauthorized && (req.Method == http.MethodGet || req.Method == http.MethodHead) {
+		wwwAuth := resp.Header.Get("Www-Authenticate")
+		token, terr := c.TokenFromWwwAuthenticate(ctx, wwwAuth, repo)
+		if terr == nil && token != "" {
+			resp.Body.Close()
+			// 复制原始请求并注入 Authorization
+			req2 := req.Clone(ctx)
+			req2.Header.Set("Authorization", "Bearer "+token)
+			return c.Do(req2)
+		}
+	}
+
+	return resp, nil
 }
 
 // PingV2 检查Docker Registry API的/v2/端点可用性
@@ -73,7 +103,7 @@ func (c *Client) PingV2(ctx context.Context, base string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	resp, err := c.http.Do(req)
+	resp, err := c.Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -95,25 +125,17 @@ func (c *Client) HeadManifest(ctx context.Context, base, repo, reference string)
 		"application/vnd.oci.image.index.v1+json",
 		"application/vnd.oci.image.manifest.v1+json",
 	}, ", "))
-	resp, err := c.http.Do(req)
+	
+	resp, err := c.DoWithAuth(ctx, req, repo)
 	if err != nil {
 		return nil, "", err
 	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		token, terr := c.TokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
-		if terr == nil && token != "" {
-			resp.Body.Close()
-			req2, _ := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
-			req2.Header = req.Header.Clone()
-			req2.Header.Set("Authorization", "Bearer "+token)
-			resp2, err2 := c.http.Do(req2)
-			if err2 != nil {
-				return nil, "", err2
-			}
-			digest := resp2.Header.Get("Docker-Content-Digest")
-			return resp2, digest, nil
-		}
+	
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, "", fmt.Errorf("head manifest failed with status: %d", resp.StatusCode)
 	}
+
 	digest := resp.Header.Get("Docker-Content-Digest")
 	return resp, digest, nil
 }
@@ -132,26 +154,20 @@ func (c *Client) GetManifest(ctx context.Context, base, repo, reference string) 
 		"application/vnd.oci.image.index.v1+json",
 		"application/vnd.oci.image.manifest.v1+json",
 	}, ", "))
-	resp, err := c.http.Do(req)
+
+	resp, err := c.DoWithAuth(ctx, req, repo)
 	if err != nil {
 		return nil, "", err
 	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		token, terr := c.TokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
-		if terr == nil && token != "" {
-			resp.Body.Close()
-			req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-			req2.Header = req.Header.Clone()
-			req2.Header.Set("Authorization", "Bearer "+token)
-			resp2, err2 := c.http.Do(req2)
-			if err2 != nil {
-				return nil, "", err2
-			}
-			return resp2, resp2.Header.Get("Content-Type"), nil
-		}
+
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, "", fmt.Errorf("get manifest failed with status: %d", resp.StatusCode)
 	}
+
 	return resp, resp.Header.Get("Content-Type"), nil
 }
+
 
 // ResolvePlatform 从清单列表/索引中选择匹配的描述符
 func (c *Client) ResolvePlatform(ctx context.Context, base, repo, reference, os, arch, variant string) (string, string, error) {
@@ -188,20 +204,7 @@ func (c *Client) HeadBlob(ctx context.Context, base, repo, digest string) (*http
 	base = strings.TrimSpace(base)
 	url := strings.TrimRight(base, "/") + "/v2/" + strings.TrimLeft(repo, "/") + "/blobs/" + digest
 	req, _ := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		token, terr := c.TokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
-		if terr == nil && token != "" {
-			resp.Body.Close()
-			req2, _ := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
-			req2.Header.Set("Authorization", "Bearer "+token)
-			return c.http.Do(req2)
-		}
-	}
-	return resp, nil
+	return c.DoWithAuth(ctx, req, repo)
 }
 
 // GetBlob 对/v2/<repo>/blobs/<digest>执行GET请求
@@ -209,21 +212,9 @@ func (c *Client) GetBlob(ctx context.Context, base, repo, digest string) (*http.
 	base = strings.TrimSpace(base)
 	url := strings.TrimRight(base, "/") + "/v2/" + strings.TrimLeft(repo, "/") + "/blobs/" + digest
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		token, terr := c.TokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
-		if terr == nil && token != "" {
-			resp.Body.Close()
-			req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-			req2.Header.Set("Authorization", "Bearer "+token)
-			return c.http.Do(req2)
-		}
-	}
-	return resp, nil
+	return c.DoWithAuth(ctx, req, repo)
 }
+
 
 // EnsureToken 确保特定仓库和作用域的令牌已就绪
 func (c *Client) EnsureToken(ctx context.Context, base, repo, scope string) (string, error) {
@@ -265,9 +256,13 @@ func (c *Client) FetchTokenWithOverride(ctx context.Context, hdr string, repo st
 	}
 
 	// 识别 Registry 域名，用于缓存 Key
+	// 如果是 Docker Hub 相关的 Service，统一使用 docker.io 作为 Key 实现 Token 复用
 	registry := GetRegistryFromURL(realm)
 	if registry == "" {
 		registry = service
+	}
+	if service == "registry.docker.io" {
+		registry = "docker.io"
 	}
 
 	return c.AuthManager.FetchToken(ctx, registry, realm, service, scope)
@@ -279,13 +274,24 @@ func GetRegistryFromURL(u string) string {
 	if err != nil {
 		return ""
 	}
-	host := parsed.Hostname()
-	if strings.Contains(host, "docker.io") {
+	host := strings.ToLower(parsed.Hostname())
+	if host == "" {
+		return ""
+	}
+	
+	if strings.Contains(host, "docker.io") || strings.Contains(host, "docker.com") {
 		return "docker.io"
 	}
 	if strings.Contains(host, "ghcr.io") {
 		return "ghcr.io"
 	}
+	if strings.Contains(host, "quay.io") {
+		return "quay.io"
+	}
+	if strings.Contains(host, "gcr.io") {
+		return "gcr.io"
+	}
+	
 	return host
 }
 
@@ -300,28 +306,9 @@ func (c *Client) GetBlobRange(ctx context.Context, base, repo, digest string, st
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
 	}
 
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-
-	if resp.StatusCode == http.StatusUnauthorized {
-		token, terr := c.TokenFromWwwAuthenticate(ctx, resp.Header.Get("Www-Authenticate"), repo)
-		if terr == nil && token != "" {
-			resp.Body.Close()
-			req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, blobURL, nil)
-			if end >= 0 {
-				req2.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-			} else {
-				req2.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
-			}
-			req2.Header.Set("Authorization", "Bearer "+token)
-			return c.http.Do(req2)
-		}
-	}
-
-	return resp, nil
+	return c.DoWithAuth(ctx, req, repo)
 }
+
 
 // NewOptimized 创建一个针对高并发、多镜源场景深度优化的HTTP客户端
 func NewOptimized(timeout time.Duration, maxIdleConnsPerHost int, am *auth.AuthManager) *Client {

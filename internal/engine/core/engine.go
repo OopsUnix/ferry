@@ -158,8 +158,18 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 		return err
 	}
 
-	// 动态计算位图精度
+	// 动态计算切片大小 (自适应算法)
+	// 理想目标是将文件切成 32-64 个分片以平衡并发度与管理开销
 	sliceSize := e.policy.Scheduling.MinSliceSize
+	if meta.Size > e.policy.Scheduling.MinSliceSize*32 {
+		idealSize := meta.Size / 32
+		// 按 1MB 向上取整
+		mb := int64(1024 * 1024)
+		sliceSize = ((idealSize + mb - 1) / mb) * mb
+		if sliceSize > e.policy.Scheduling.MaxSliceSize {
+			sliceSize = e.policy.Scheduling.MaxSliceSize
+		}
+	}
 	numChunks := int((meta.Size + sliceSize - 1) / sliceSize)
 
 	ulog.Debugf("🧩 Blob Partitioning Strategy (%s): Total %s, SliceSize: %d KB, Total Slices: %d",
@@ -211,7 +221,7 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 		func(offset int, size int64) {
 			e.totalBytes.Add(size)
 			startIdx := offset / int(sliceSize)
-			endIdx := int(int64(offset)+size-1) / int(sliceSize)
+			endIdx := (offset + int(size) - 1) / int(sliceSize)
 			for i := startIdx; i <= endIdx; i++ {
 				bitmap.MarkCompleted(i)
 			}
@@ -221,6 +231,7 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 			e.activeWorkers.Add(int64(delta))
 		},
 	)
+	pool.SetSliceSize(sliceSize)
 
 	gCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

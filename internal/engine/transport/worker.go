@@ -13,6 +13,7 @@ import (
 	"docker-relay-service/internal/config"
 	"docker-relay-service/internal/engine/model"
 	"docker-relay-service/internal/engine/provider"
+	"docker-relay-service/internal/engine/scheduler"
 )
 
 // DownloadWorker 下载工作者
@@ -73,7 +74,7 @@ func (w *DownloadWorker) Execute(ctx context.Context, node string, r *model.Down
 	// 1. 严格校验 Content-Length
 	expectedSize := r.End - r.Start + 1
 	if resp.ContentLength > 0 && resp.ContentLength != expectedSize {
-		return nil, fmt.Errorf("content-length mismatch: expected %d, got %d", expectedSize, resp.ContentLength)
+		return nil, fmt.Errorf("%s: content-length mismatch: expected %d, got %d", scheduler.ReasonRangeUnsupported, expectedSize, resp.ContentLength)
 	}
 
 	// 2. 写入文件并校验实际下载长度

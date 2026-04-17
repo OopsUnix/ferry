@@ -87,29 +87,35 @@ const DefaultConfigTemplate = `server:
     cert_file: server.crt
     key_file: server.key
 log:
-    level: info                            # 日志级别：DEBUG/INFO/WARNING/ERROR
-    file: /data/hubp.log                   # 日志文件路径
+    level: info                                # 日志级别：INFO/DEBUG/WARNING/ERROR
+    file: /data/hubp.log                       # 日志文件路径
 download:
-    timeout: 30                            # 下载超时时间 (秒)
-    retry_count: 3                         # 下载重试次数
-    retry_delay: 1                         # 重试延迟 (秒)
+    timeout: 30                                # 下载超时时间 (秒)
+    retry_count: 3                             # 下载重试次数
+    retry_delay: 1                             # 重试延迟 (秒)
     cache:
         enabled: true
-        dir: ./cache                       # 缓存目录路径
-        max_size_gb: 10                    # 缓存最大容量（GB）
-        lru_enabled: true                  # LRU 缓存淘汰，达到上限时自动清理久未使用缓存
+        dir: ./cache                           # 缓存目录路径
+        max_size_gb: 10                        # 缓存最大容量（GB）
+        lru_enabled: true                      # LRU 缓存淘汰，达到上限时自动清理久未使用缓存
     engine:
-        max_concurrency: 200               # 全局最大并发下载数
-        slice_size_kb: 1024                # 调度位图精度 (KB)
+        max_concurrency: 200                   # 全局最大并发下载数
+        slice_size_kb: 4096                    # 调度位图精度 (KB)
 relay:
-    source: ""                             # 镜像源文件路径 (本地路径或远程URL)，留空使用默认远端源
-    update_interval: 72                    # 远端镜像源更新间隔 (小时)，默认3天
+    source: ""                                 # 镜像源文件路径 (本地路径或远程URL)，留空使用默认远端源
+    update_interval: 72                        # 远端镜像源更新间隔 (小时)，默认3天
     mirror:
-      - name: docker-registry
+      - name: docker.io
         enabled: true  
-        chunk_size: 0                      # 每个分片大小（字节），≤0 表示启用自适应分片
-        concurrency: 50                    # 并行下载线程数
-        sentinel_image: library/alpine:latest  # 初始镜源画像探测镜像
+        chunk_size: 0                          # 每个分片大小（字节），≤0 表示启用自适应分片
+        concurrency: 50                        # 并行下载线程数
+        sentinel_image: library/nginx:alpine   # 初始镜源画像探测镜像
+        initial_probe_disabled_duration: 24    # 镜源出错熔断时间 (小时)
+      - name: ghcr.io
+        enabled: true  
+        chunk_size: 0                          # 每个分片大小（字节），≤0 表示启用自适应分片
+        concurrency: 50                        # 并行下载线程数
+        sentinel_image: fatedier/frpc:v0.67.0  # 初始镜源画像探测镜像
         initial_probe_disabled_duration: 24    # 镜源出错熔断时间 (小时)
 `
 
@@ -147,11 +153,19 @@ func DefaultConfig() *Config {
 			UpdateInterval: 72,
 			Mirror: []MirrorConfig{
 				{
-					Name:                         "docker-registry",
+					Name:                         "docker.io",
 					Enabled:                      true,
 					ChunkSize:                    0,
 					Concurrency:                  50,
-					SentinelImage:                "library/alpine:latest",
+					SentinelImage:                "library/nginx:alpine",
+					InitialProbeDisabledDuration: 24,
+				},
+				{
+					Name:                         "ghcr.io",
+					Enabled:                      true,
+					ChunkSize:                    0,
+					Concurrency:                  50,
+					SentinelImage:                "fatedier/frpc:v0.67.0",
 					InitialProbeDisabledDuration: 24,
 				},
 			},

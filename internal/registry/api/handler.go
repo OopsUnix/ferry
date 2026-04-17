@@ -18,11 +18,12 @@ import (
 
 // Handler 服务处理器
 type Handler struct {
-	client    *client.Client
-	BaseURL   string
-	accel     bool
-	dockerSvc *service.DockerService
-	IsHTTPS   bool
+	client         *client.Client
+	BaseURL        string
+	accel          bool
+	dockerSvc      *service.DockerService
+	dockerServices map[string]*service.DockerService
+	IsHTTPS        bool
 }
 
 func NewHandler(c *client.Client, base string, accel bool, ds *service.DockerService) *Handler {
@@ -32,6 +33,10 @@ func NewHandler(c *client.Client, base string, accel bool, ds *service.DockerSer
 		accel:     accel,
 		dockerSvc: ds,
 	}
+}
+
+func (h *Handler) SetDockerServices(svcs map[string]*service.DockerService) {
+	h.dockerServices = svcs
 }
 
 func (h *Handler) GetDockerService() *service.DockerService {
@@ -45,35 +50,96 @@ func (h *Handler) SetupRoutes() *http.ServeMux {
 	return mux
 }
 
+// parseRegistryAndRepo 从路径中解析出 Registry 和 Repository
+// 路径格式可能是:
+// 1. /v2/library/alpine/manifests/latest (默认 docker.io)
+// 2. /v2/ghcr.io/linuxserver/nginx/manifests/latest (明确指定 ghcr.io)
+func (h *Handler) parseRegistryAndRepo(path string) (registry, repo, remainder string) {
+	p := strings.TrimPrefix(path, "/v2/")
+	parts := strings.Split(p, "/")
+
+	if len(parts) > 0 && strings.Contains(parts[0], ".") {
+		// 第一段包含点，认为是域名 (Registry)
+		registry = parts[0]
+		// 寻找 blobs 或 manifests 的位置来切分 repo 和 remainder
+		for i, part := range parts[1:] {
+			if part == "blobs" || part == "manifests" || part == "tags" {
+				repo = strings.Join(parts[1:i+1], "/")
+				remainder = strings.Join(parts[i+1:], "/")
+				return
+			}
+		}
+		repo = strings.Join(parts[1:], "/")
+		return
+	}
+
+	// 默认为 docker.io
+	registry = "docker.io"
+	for i, part := range parts {
+		if part == "blobs" || part == "manifests" || part == "tags" {
+			repo = strings.Join(parts[:i], "/")
+			remainder = strings.Join(parts[i:], "/")
+			return
+		}
+	}
+	repo = p
+	return
+}
+
 func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
+	// 1. 处理根路径探测 (Auth Termination 入口)
+	if r.URL.Path == "/v2/" {
+		w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, "{}")
+		return
+	}
+	if r.URL.Path == "/v2" {
+		w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
+		w.Header().Set("Location", "/v2/")
+		w.WriteHeader(http.StatusMovedPermanently)
+		fmt.Fprint(w, "<a href=\"/v2/\">Moved Permanently</a>.\n")
+		return
+	}
+
 	if strings.HasSuffix(r.URL.Path, "/auth") {
 		h.handleAuth(w, r)
 		return
 	}
 
+	regName, repo, _ := h.parseRegistryAndRepo(r.URL.Path)
+	
+	// 根据解析出的 Registry 选取对应的服务实例
+	ds := h.dockerSvc
+	if h.dockerServices != nil {
+		if specificDS, ok := h.dockerServices[regName]; ok {
+			ds = specificDS
+		}
+	}
+
 	// 捕获清单请求（HEAD 或 GET）并触发分析
 	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.Contains(r.URL.Path, "/manifests/") {
-		pathParts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v2/"), "/manifests/")
-		if len(pathParts) >= 2 {
-			repo := pathParts[0]
-			tag := pathParts[1]
-			if h.dockerSvc != nil {
-				// 异步分析，允许 HEAD 请求快速返回并由中间件记录日志
-				go func(r, t string) {
-					h.dockerSvc.AnalyzeImageInventory(context.Background(), r, t)
-				}(repo, tag)
+		if ds != nil {
+			// 提取 tag 或 digest
+			pathParts := strings.Split(r.URL.Path, "/manifests/")
+			if len(pathParts) >= 2 {
+				tag := pathParts[1]
+				// 异步分析
+				go func(rs *service.DockerService, rp, t string) {
+					rs.AnalyzeImageInventory(context.Background(), rp, t)
+				}(ds, repo, tag)
 			}
 		}
 	}
 
+	// 加速下载逻辑
 	if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/") {
-		p := strings.TrimPrefix(r.URL.Path, "/v2/")
-		idx := strings.Index(p, "/blobs/")
+		idx := strings.Index(r.URL.Path, "/blobs/")
 		if idx > 0 {
-			repo := p[:idx]
-			digest := strings.TrimPrefix(p[idx+len("/blobs/"):], "/")
-			if h.accel && r.Header.Get("Range") == "" && h.dockerSvc != nil {
-				dp := h.dockerSvc.GetResourceProvider(repo)
+			digest := strings.TrimPrefix(r.URL.Path[idx+len("/blobs/"):], "/")
+			if h.accel && r.Header.Get("Range") == "" && ds != nil {
+				dp := ds.GetResourceProvider(repo)
 				meta, err := dp.GetMetadata(r.Context(), digest)
 				if err == nil {
 					// 设置响应头
@@ -84,21 +150,33 @@ func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
 					w.WriteHeader(http.StatusOK)
 
 					req := model.DownloadRequest{Repository: repo, Digest: digest}
-					if err := h.dockerSvc.DownloadBlobStreaming(r.Context(), req, w); err != nil {
-						ulog.Errorf("加速流式下载失败 (%s): %v", digest[:12], err)
+					if err := ds.DownloadBlobStreaming(r.Context(), req, w); err != nil {
+						ulog.Errorf("[%s] 加速流式下载失败 (%s): %v", regName, digest[:12], err)
 					}
 					return
 				}
-				ulog.Warnf("获取元数据失败，回退到代理模式: %v", err)
+				ulog.Warnf("[%s] 获取元数据失败，回退到代理模式: %v", regName, err)
 			}
 		}
 	}
 
-	// Proxy fallback
-	upstream := strings.TrimRight(h.BaseURL, "/") + r.URL.Path
+	// Proxy fallback 动态回源
+	targetReg := regName
+	if targetReg == "docker.io" {
+		targetReg = "registry-1.docker.io"
+	}
+
+	// 构建真实的 V2 请求路径（移除路径中的 Registry 前缀）
+	v2Path := r.URL.Path
+	if regName != "docker.io" && strings.HasPrefix(v2Path, "/v2/"+regName+"/") {
+		v2Path = "/v2/" + strings.TrimPrefix(v2Path, "/v2/"+regName+"/")
+	}
+
+	upstream := fmt.Sprintf("https://%s%s", targetReg, v2Path)
 	if r.URL.RawQuery != "" {
 		upstream += "?" + r.URL.RawQuery
 	}
+
 	req, _ := http.NewRequestWithContext(r.Context(), r.Method, upstream, r.Body)
 	for k, vv := range r.Header {
 		if strings.EqualFold(k, "Host") {
@@ -108,16 +186,19 @@ func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
 			req.Header.Add(k, v)
 		}
 	}
-	resp, err := h.client.Do(req)
+
+	// 使用带透明认证的请求方法
+	resp, err := h.client.DoWithAuth(r.Context(), req, repo)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
+
 	for k, vv := range resp.Header {
 		for _, v := range vv {
 			if strings.EqualFold(k, "Www-Authenticate") && resp.StatusCode == 401 {
-				w.Header().Add(k, h.modifyWwwAuthenticate(v, r.Host))
+				w.Header().Add(k, h.modifyWwwAuthenticate(v, r.Host, regName))
 			} else {
 				w.Header().Add(k, v)
 			}
@@ -127,15 +208,19 @@ func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
 	io.Copy(w, resp.Body)
 }
 
-func (h *Handler) modifyWwwAuthenticate(authHeader, host string) string {
+func (h *Handler) modifyWwwAuthenticate(authHeader, host, registry string) string {
 	if strings.Contains(authHeader, "Bearer") {
 		scheme := "http"
 		if h.IsHTTPS {
 			scheme = "https"
 		}
 
-		// 提取上游的 service 名称（如果有），否则默认使用 registry.docker.io
-		serviceName := "registry.docker.io"
+		// 提取上游的 service 名称，如果没找到则使用解析出的 registry
+		serviceName := registry
+		if registry == "docker.io" {
+			serviceName = "registry.docker.io"
+		}
+
 		re := `service="([^"]+)"`
 		if matches := ulog.ParseFromHeader(authHeader, re); matches != "" {
 			serviceName = matches

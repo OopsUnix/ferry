@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -83,7 +84,7 @@ func (ds *DockerService) DownloadBlobStreaming(ctx context.Context, req model.Do
 
 // GetResourceProvider 获取资源提供者
 func (ds *DockerService) GetResourceProvider(repository string) *DockerResourceProvider {
-	return NewDockerResourceProvider(ds.manifestProcessor.GetClient(), ds.connectionPool, ds.config.MirrorURLs, repository)
+	return NewDockerResourceProvider(ds.manifestProcessor.GetClient(), ds.connectionPool, ds.config.MirrorURLs, repository, ds.config.Registry)
 }
 
 func (ds *DockerService) getDownloadMode() string {
@@ -109,9 +110,13 @@ func (ds *DockerService) AnalyzeImageInventory(ctx context.Context, repository, 
 // InitialProbe 初始采样探测并为引擎注入长期信誉
 func (ds *DockerService) InitialProbe(ctx context.Context) {
 	sentinel := ds.config.SentinelImage
-	ulog.Infof("🚀 正在启动镜源采样探测 (Registry: %s, 哨兵镜像: %s)...", ds.config.Registry, sentinel)
+	if sentinel == "" {
+		ulog.Warnf("%s 未配置采样镜像，跳过初始探测", ds.config.Registry)
+		return
+	}
+	ulog.Infof("启动 %s 镜像源全量采样探测 (%s)...", ds.config.Registry, sentinel)
 
-	// 0. Token 预热
+	// 2. Token 预热
 	repo := sentinel
 	tag := "latest"
 	if parts := strings.Split(sentinel, ":"); len(parts) > 1 {
@@ -122,53 +127,34 @@ func (ds *DockerService) InitialProbe(ctx context.Context) {
 	}
 
 	scope := "repository:" + repo + ":pull"
-
-	// 动态确定主 Registry 地址 (用于 Token 获取)
 	mainRegistry := "https://" + ds.config.Registry
 	if ds.config.Registry == "docker.io" {
 		mainRegistry = "https://registry-1.docker.io"
 	}
 
-	ulog.Infof("正在预热 %s Token: %s", ds.config.Registry, scope)
 	if _, err := ds.manifestProcessor.GetClient().EnsureToken(ctx, mainRegistry, repo, scope); err != nil {
-		ulog.Warnf("Token 预热失败 (不影响后续流程): %v", err)
-	} else {
-		ulog.Infof("✅ Token 预热成功")
+		ulog.Warnf("Token 预热失败: %v", err)
 	}
 
-	// 1. 获取清单
+	// 3. 获取清单 (必须获取全部 Blobs 信息)
 	manifestInfo, err := ds.manifestProcessor.ProcessImageRequest(ctx, repo, tag)
 	if err != nil || len(manifestInfo.Blobs) == 0 {
 		ulog.Warnf("%s 探测预处理失败: 无法获取清单 (%v)", ds.config.Registry, err)
 		return
 	}
 
-	// 2. 选取探测目标 (512KB)
-	var probeBlob *model.BlobInfo
-	for _, b := range manifestInfo.Blobs {
-		if b.Size > 512*1024 {
-			probeBlob = &b
-			break
-		}
-	}
-	if probeBlob == nil {
-		probeBlob = &manifestInfo.Blobs[0]
-	}
+	ulog.Debugf("[%s] 准备对 %d 个层进行全量并发采样", ds.config.Registry, len(manifestInfo.Blobs))
 
-	platformStr := "unknown"
-	if manifestInfo.Platform != "" && manifestInfo.Architecture != "" {
-		platformStr = fmt.Sprintf("%s/%s", manifestInfo.Platform, manifestInfo.Architecture)
-	}
-	ulog.Infof("采样镜像层: %s/%s (大小: %s)", platformStr, probeBlob.Digest, ulog.FormatBytes(probeBlob.Size))
-
-	// 3. 并发探测并反馈信誉库
+	// 4. 并发探测并反馈信誉库
 	mirrors := ds.config.MirrorURLs
 	type probeResult struct {
-		mirror   string
-		status   string // "+", "-", "#"
-		size     int64
-		duration time.Duration
-		err      error
+		mirror         string
+		status         string // "+", "-", "#"
+		size           int64
+		duration       time.Duration
+		err            error
+		statusCode     int
+		detailedReason string
 	}
 
 	var wg sync.WaitGroup
@@ -188,80 +174,131 @@ func (ds *DockerService) InitialProbe(ctx context.Context) {
 			c, err := ds.connectionPool.GetClient(mirror)
 			if err != nil {
 				res.err = err
+				res.detailedReason = fmt.Sprintf("Conn Error: %v", err)
 				atomic.AddInt32(&failCount, 1)
 				return
 			}
 
-			probeSize := int64(512 * 1024)
-			if probeSize > probeBlob.Size {
-				probeSize = probeBlob.Size
-			}
-			res.size = probeSize
+			// 5. 对该镜像的所有层执行并发采样测试
+			var totalSize int64
+			var rangeSupported = true
+			var mirrorFail = false
+			var blobWg sync.WaitGroup
+			var lastStatus int
+			var localReason string
+			var mu sync.Mutex
 
-			// 使用标准化客户端执行 Range 请求
-			resp, err := c.GetBlobRange(ctx, mirror, repo, probeBlob.Digest, 0, probeSize-1)
-
-			// 能力判定与归因
-			if err == nil {
-				defer resp.Body.Close()
-
-				if resp.StatusCode == http.StatusPartialContent {
-					// 1. 标准分片支持
-					n, err := io.CopyN(io.Discard, resp.Body, probeSize)
-					res.duration = time.Since(start)
-					if err == nil && n == probeSize {
-						res.status = "+"
-						atomic.AddInt32(&successCount, 1)
-						if ds.engine != nil {
-							ds.engine.ReportWithReason(dp, mirror, probeSize, res.duration, true, scheduler.ReasonNone)
-						}
-					}
-				} else if resp.StatusCode == http.StatusOK {
-					// 2. 仅支持全量 (强制返回 200 OK)
-					res.status = "#"
-					atomic.AddInt32(&limitedCount, 1)
-					if ds.engine != nil {
-						ds.engine.ReportWithReason(dp, mirror, 0, time.Since(start), true, scheduler.ReasonRangeUnsupported)
-					}
-				} else if resp.StatusCode == http.StatusBadRequest {
-					// 3. 不支持 Range 头 (返回 400)
-					res.status = "#"
-					res.err = fmt.Errorf("Range Unsupported")
-					atomic.AddInt32(&limitedCount, 1)
-					if ds.engine != nil {
-						ds.engine.ReportWithReason(dp, mirror, 0, time.Since(start), true, scheduler.ReasonRangeUnsupported)
-					}
-				} else if resp.StatusCode == http.StatusTooManyRequests {
-					// 4. 限流
-					res.status = "-"
-					res.err = fmt.Errorf("Rate Limited")
-					atomic.AddInt32(&failCount, 1)
-					if ds.engine != nil {
-						ds.engine.ReportWithReason(dp, mirror, 0, time.Since(start), false, scheduler.ReasonRateLimit)
-					}
-				} else if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-					// 5. 认证/权限失败
-					res.status = "-"
-					res.err = fmt.Errorf("Auth Failed (%d)", resp.StatusCode)
-					atomic.AddInt32(&failCount, 1)
-					if ds.engine != nil {
-						ds.engine.ReportWithReason(dp, mirror, 0, time.Since(start), false, scheduler.ReasonAuthDenied)
-					}
-				} else {
-					// 其他 HTTP 错误
-					res.err = fmt.Errorf("HTTP %d", resp.StatusCode)
-					atomic.AddInt32(&failCount, 1)
-					if ds.engine != nil {
-						ds.engine.Report(dp, mirror, 0, time.Since(start), false)
-					}
+			updateMirrorState := func(code int, reason string, isFail bool, isRange bool) {
+				mu.Lock()
+				defer mu.Unlock()
+				lastStatus = code
+				if localReason == "" {
+					localReason = reason
 				}
-			} else {
-				// 网络级错误 (Timeout, DNS, EOF)
-				res.err = err
+				if isFail { mirrorFail = true }
+				if !isRange { rangeSupported = false }
+			}
+
+			// 限制采样每个层的大小 (4MB，符合新的最小分片值)
+			const singleProbeSize = 4 * 1024 * 1024
+
+			for _, b := range manifestInfo.Blobs {
+				blobWg.Add(1)
+				go func(blob model.BlobInfo) {
+					defer blobWg.Done()
+					psize := int64(singleProbeSize)
+					if psize > blob.Size {
+						psize = blob.Size
+					}
+
+					reqURL := mirror // 基础 URL，Provider 会拼接完整路径
+					req, _ := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
+					req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", 0, psize-1))
+					
+					// 注入与真实下载完全一致的请求头 (包含 Auth, UA 等)
+					if err := dp.PrepareRequest(ctx, req, mirror, blob.Digest); err != nil {
+						updateMirrorState(0, fmt.Sprintf("Prepare Error: %v", err), true, true)
+						return
+					}
+
+					resp, err := c.Do(req)
+					if err != nil {
+						updateMirrorState(0, fmt.Sprintf("Network Error: %v", err), true, true)
+						return
+					}
+					defer resp.Body.Close()
+
+					if resp.StatusCode == http.StatusPartialContent {
+						updateMirrorState(206, "", false, true)
+						n, _ := io.Copy(io.Discard, resp.Body)
+						atomic.AddInt64(&totalSize, n)
+						
+						if blob.Size == 0 {
+							contentRange := resp.Header.Get("Content-Range")
+							if parts := strings.Split(contentRange, "/"); len(parts) == 2 {
+								var realSize int64
+								fmt.Sscanf(parts[1], "%d", &realSize)
+								if realSize > 0 { blob.Size = realSize }
+							}
+						}
+					} else if resp.StatusCode == http.StatusOK {
+						updateMirrorState(200, "Range Unsupported", false, false)
+					} else {
+						body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+						errorMsg := string(body)
+						if strings.Contains(errorMsg, "Just a moment...") || strings.Contains(errorMsg, "cf-challenge") {
+							errorMsg = "Cloudflare challenge"
+						} else {
+							var regErr struct {
+								Errors []struct {
+									Code    string      `json:"code"`
+									Message string      `json:"message"`
+									Detail  interface{} `json:"detail"`
+								} `json:"errors"`
+							}
+							if json.Unmarshal(body, &regErr) == nil && len(regErr.Errors) > 0 {
+								errorMsg = regErr.Errors[0].Message
+								if detail := fmt.Sprintf("%v", regErr.Errors[0].Detail); detail != "" && detail != "<nil>" {
+									errorMsg += " (" + detail + ")"
+								}
+							}
+						}
+						updateMirrorState(resp.StatusCode, errorMsg, false, false)
+					}
+				}(b)
+			}
+			blobWg.Wait()
+
+			res.duration = time.Since(start)
+			res.size = totalSize
+			res.statusCode = lastStatus
+			res.detailedReason = localReason
+
+			reportReason := scheduler.ReasonNone
+			if res.detailedReason != "" {
+				reportReason = fmt.Sprintf("%d - %s", res.statusCode, res.detailedReason)
+				if res.statusCode == 0 { reportReason = res.detailedReason }
+			}
+
+			if mirrorFail {
 				atomic.AddInt32(&failCount, 1)
 				if ds.engine != nil {
-					// 将网络连接问题归因为超时
-					ds.engine.ReportWithReason(dp, mirror, 0, time.Since(start), false, scheduler.ReasonTimeout)
+					ds.engine.ReportWithReason(dp, mirror, 0, res.duration, false, reportReason)
+				}
+				return
+			}
+
+			if rangeSupported && totalSize > 0 {
+				res.status = "+"
+				atomic.AddInt32(&successCount, 1)
+				if ds.engine != nil {
+					ds.engine.ReportWithReason(dp, mirror, totalSize, res.duration, true, scheduler.ReasonNone)
+				}
+			} else {
+				res.status = "#"
+				atomic.AddInt32(&limitedCount, 1)
+				if ds.engine != nil {
+					ds.engine.ReportWithReason(dp, mirror, 0, res.duration, true, reportReason)
 				}
 			}
 		}(i, m)
@@ -270,8 +307,8 @@ func (ds *DockerService) InitialProbe(ctx context.Context) {
 
 	// 格式化树状日志输出
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("%s 镜源初始权重画像探测完成：\n", ds.config.Registry))
-	sb.WriteString(fmt.Sprintf("🗃️ %s (总数: %d, 可用: %d, 受限: %d, 失败: %d)\n",
+	sb.WriteString(fmt.Sprintf("%s 镜像源初始画像采样完成：\n", ds.config.Registry))
+	sb.WriteString(fmt.Sprintf("🐳 %s (总数: %d, 可用: %d, 受限: %d, 失败: %d)\n",
 		ds.config.Registry, totalCount, successCount, limitedCount, failCount))
 
 	for i, res := range results {
@@ -282,18 +319,20 @@ func (ds *DockerService) InitialProbe(ctx context.Context) {
 
 		statusMarker := fmt.Sprintf("[%s]", res.status)
 		durationStr := res.duration.Truncate(time.Millisecond).String()
-		if res.status == "-" {
-			durationStr = "FAILED"
-			if res.err != nil {
-				durationStr = fmt.Sprintf("ERR: %v", res.err)
-			}
-		} else if res.status == "#" {
-			durationStr = "LIMITED"
+		
+		statusStr := fmt.Sprintf("%d", res.statusCode)
+		if res.statusCode == 0 {
+			statusStr = "---"
 		}
 
-		sb.WriteString(fmt.Sprintf("%s [%02d] %s %-40s | %6s | %s\n",
+		abnormalInfo := ""
+		if res.status != "+" {
+			abnormalInfo = res.detailedReason
+		}
+
+		sb.WriteString(fmt.Sprintf("%s [%02d] %s %-40s | %3s | %8s | %8s | %s\n",
 			connector, i+1, statusMarker, res.mirror,
-			ulog.FormatBytes(res.size), durationStr))
+			statusStr, durationStr, ulog.FormatBytes(res.size), abnormalInfo))
 	}
 	ulog.Info(sb.String())
 }

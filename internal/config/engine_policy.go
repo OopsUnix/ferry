@@ -59,9 +59,9 @@ func NewEnginePolicy(cfg EngineConfig) *EnginePolicy {
 
 	p := &EnginePolicy{
 		Scheduling: SchedulingPolicy{
-			MinSliceSize:     1024 * 1024,
-			MaxSliceSize:     32 * 1024 * 1024,
-			BaseChunkSize:    4 * 1024 * 1024,
+			MinSliceSize:     4 * 1024 * 1024,
+			MaxSliceSize:     512 * 1024 * 1024,
+			BaseChunkSize:    16 * 1024 * 1024,
 			AdaptivityFactor: 2.0,
 		},
 		Reputation: ReputationPolicy{
@@ -100,5 +100,5 @@ func NewEnginePolicy(cfg EngineConfig) *EnginePolicy {
 
 // GetDefaultPolicy 提供一个不带外部配置的纯默认策略
 func GetDefaultPolicy() *EnginePolicy {
-	return NewEnginePolicy(EngineConfig{MaxConcurrency: 20, SliceSizeKB: 1024})
+	return NewEnginePolicy(EngineConfig{MaxConcurrency: 20, SliceSizeKB: 4096})
 }

@@ -40,6 +40,7 @@ type WorkerPool struct {
 	destFile       *os.File
 	onChunkDone    func(index int, size int64)
 	onWorkerCount  func(delta int32)
+	sliceSize      int64
 
 	// 状态管理
 	mu          sync.Mutex
@@ -98,6 +99,10 @@ func (p *WorkerPool) getRangeLock(offset int64) *sync.Mutex {
 	return l
 }
 
+func (p *WorkerPool) SetSliceSize(size int64) {
+	p.sliceSize = size
+}
+
 func (p *WorkerPool) Start(ctx context.Context) error {
 	var wg sync.WaitGroup
 	errCh := make(chan error, p.maxConcurrency+1)
@@ -125,7 +130,7 @@ func (p *WorkerPool) Start(ctx context.Context) error {
 					bestNode := p.balancer.SelectNodeForTask(p.scheduler.TotalSize())
 					perf := p.balancer.GetNodePerf(bestNode)
 					
-					dr, ok := p.scheduler.GetNextRange(perf)
+					dr, ok := p.scheduler.GetNextRange(perf, p.sliceSize)
 					if !ok {
 						return
 					}
@@ -267,11 +272,13 @@ func (p *WorkerPool) executeWithRetry(ctx context.Context, w *DownloadWorker, no
 
 		reason := scheduler.ReasonNone
 		errStr := err.Error()
-		if strings.Contains(errStr, "400") {
+		if strings.Contains(errStr, scheduler.ReasonRangeUnsupported) || strings.Contains(errStr, "400") {
 			reason = scheduler.ReasonRangeUnsupported
-		} else if strings.Contains(errStr, "429") {
+		} else if strings.Contains(errStr, scheduler.ReasonRateLimit) || strings.Contains(errStr, "429") {
 			reason = scheduler.ReasonRateLimit
-		} else if strings.Contains(errStr, "timeout") {
+		} else if strings.Contains(errStr, scheduler.ReasonAuthDenied) || strings.Contains(errStr, "401") || strings.Contains(errStr, "403") {
+			reason = scheduler.ReasonAuthDenied
+		} else if strings.Contains(errStr, "timeout") || strings.Contains(errStr, "deadline") || strings.Contains(errStr, "canceled") {
 			reason = scheduler.ReasonTimeout
 		}
 

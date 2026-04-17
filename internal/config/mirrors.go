@@ -151,7 +151,7 @@ func (mp *MirrorPool) updateFromJSON(data []byte) error {
 	}
 
 	mp.lastCheck = time.Now()
-	ulog.Infof("镜像源已更新 (共加载 %d 个 Registry, %d 个地址)", len(mp.mirrors), totalCount)
+	ulog.Infof("成功加载镜像源列表 (%d Registry, %d Mirrors)", len(mp.mirrors), totalCount)
 	return nil
 }
 
