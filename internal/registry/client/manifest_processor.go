@@ -4,6 +4,8 @@ package client
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -44,7 +46,7 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 	var errDetails []string
 
 	for _, mirror := range mp.mirrors {
-		resp, ctype, getErr := mp.client.GetManifest(ctx, mirror, repo, tag)
+		resp, ctype, getErr := mp.client.GetManifest(ctx, mirror, repo, tag, "")
 		if getErr != nil {
 			errDetails = append(errDetails, fmt.Sprintf("%s: %v", mirror, getErr))
 			continue
@@ -75,6 +77,43 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 
 	// 处理单清单 (Manifest)
 	return mp.handleSingleManifest(ctx, body, repo, tag)
+}
+
+// GetManifestContent 从镜像源拉取清单原始内容（镜像源优先，供响应直出）
+// 返回清单字节、Content-Type 与 Digest（优先取响应头，缺失时按 body 计算 sha256）
+// 不做索引下钻：首个返回 200 的镜像源即命中
+func (mp *ManifestProcessor) GetManifestContent(
+	ctx context.Context,
+	repo, reference, accept string,
+) ([]byte, string, string, error) {
+	var errDetails []string
+
+	for _, mirror := range mp.mirrors {
+		resp, ctype, getErr := mp.client.GetManifest(ctx, mirror, repo, reference, accept)
+		if getErr != nil {
+			errDetails = append(errDetails, fmt.Sprintf("%s: %v", mirror, getErr))
+			continue
+		}
+
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil {
+			errDetails = append(errDetails, fmt.Sprintf("%s: read body failed: %v", mirror, readErr))
+			continue
+		}
+
+		digest := resp.Header.Get("Docker-Content-Digest")
+		if digest == "" {
+			sum := sha256.Sum256(body)
+			digest = "sha256:" + hex.EncodeToString(sum[:])
+		}
+		return body, ctype, digest, nil
+	}
+
+	if len(errDetails) > 0 {
+		return nil, "", "", fmt.Errorf("所有镜像源均无法获取清单: %s", strings.Join(errDetails, "; "))
+	}
+	return nil, "", "", fmt.Errorf("无法获取清单: 未找到可用镜像源")
 }
 
 // handleManifestIndex 处理多架构索引展示

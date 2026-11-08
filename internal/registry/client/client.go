@@ -140,20 +140,25 @@ func (c *Client) HeadManifest(ctx context.Context, base, repo, reference string)
 	return resp, digest, nil
 }
 
+// defaultManifestAccept 清单请求的默认 Accept 类型列表
+const defaultManifestAccept = "application/vnd.docker.distribution.manifest.list.v2+json, " +
+	"application/vnd.docker.distribution.manifest.v2+json, " +
+	"application/vnd.oci.image.index.v1+json, " +
+	"application/vnd.oci.image.manifest.v1+json"
+
 // GetManifest 对/v2/<repo>/manifests/<reference>执行GET请求
-func (c *Client) GetManifest(ctx context.Context, base, repo, reference string) (*http.Response, string, error) {
+// accept 为空时使用默认的类型列表，非空时透传调用方的 Accept（由镜像源完成媒体类型协商）
+func (c *Client) GetManifest(ctx context.Context, base, repo, reference, accept string) (*http.Response, string, error) {
 	base = strings.TrimSpace(base)
 	url := strings.TrimRight(base, "/") + "/v2/" + strings.TrimLeft(repo, "/") + "/manifests/" + reference
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, "", err
 	}
-	req.Header.Set("Accept", strings.Join([]string{
-		"application/vnd.docker.distribution.manifest.list.v2+json",
-		"application/vnd.docker.distribution.manifest.v2+json",
-		"application/vnd.oci.image.index.v1+json",
-		"application/vnd.oci.image.manifest.v1+json",
-	}, ", "))
+	if accept == "" {
+		accept = defaultManifestAccept
+	}
+	req.Header.Set("Accept", accept)
 
 	resp, err := c.DoWithAuth(ctx, req, repo)
 	if err != nil {
@@ -171,7 +176,7 @@ func (c *Client) GetManifest(ctx context.Context, base, repo, reference string) 
 
 // ResolvePlatform 从清单列表/索引中选择匹配的描述符
 func (c *Client) ResolvePlatform(ctx context.Context, base, repo, reference, os, arch, variant string) (string, string, error) {
-	resp, ctype, err := c.GetManifest(ctx, base, repo, reference)
+	resp, ctype, err := c.GetManifest(ctx, base, repo, reference, "")
 	if err != nil {
 		return "", "", err
 	}

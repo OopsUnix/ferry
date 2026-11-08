@@ -123,6 +123,11 @@ func (ds *DockerService) AnalyzeImageInventory(ctx context.Context, repository, 
 	ds.manifestProcessor.ProcessImageRequest(ctx, repository, tag)
 }
 
+// GetManifestContent 从镜像源拉取清单原始内容（镜像源优先，失败由调用方回退代理回源）
+func (ds *DockerService) GetManifestContent(ctx context.Context, repo, reference, accept string) ([]byte, string, string, error) {
+	return ds.manifestProcessor.GetManifestContent(ctx, repo, reference, accept)
+}
+
 // InitialProbe 初始采样探测并为引擎注入长期信誉
 func (ds *DockerService) InitialProbe(ctx context.Context) {
 	sentinel := ds.config.SentinelImage

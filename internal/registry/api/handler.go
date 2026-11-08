@@ -3,7 +3,6 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -118,19 +117,33 @@ func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 捕获清单请求（HEAD 或 GET）并触发分析
-	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.Contains(r.URL.Path, "/manifests/") {
-		if ds != nil {
-			// 提取 tag 或 digest
-			pathParts := strings.Split(r.URL.Path, "/manifests/")
-			if len(pathParts) >= 2 {
-				tag := pathParts[1]
-				// 异步分析
-				go func(rs *service.DockerService, rp, t string) {
-					rs.AnalyzeImageInventory(context.Background(), rp, t)
-				}(ds, repo, tag)
-			}
+	// 清单加速：镜像源优先直出，失败才回退代理回源
+	isManifest := (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.Contains(r.URL.Path, "/manifests/")
+	manifestRef := ""
+	if isManifest {
+		if parts := strings.SplitN(r.URL.Path, "/manifests/", 2); len(parts) >= 2 {
+			manifestRef = parts[1]
 		}
+	}
+	if isManifest && h.accel && ds != nil && manifestRef != "" {
+		body, ctype, digest, err := ds.GetManifestContent(r.Context(), repo, manifestRef, r.Header.Get("Accept"))
+		if err == nil {
+			if ctype != "" {
+				w.Header().Set("Content-Type", ctype)
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+			if digest != "" {
+				w.Header().Set("Docker-Content-Digest", digest)
+			}
+			w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				w.Write(body)
+			}
+			ulog.Infof("[%s] manifest 直出镜像源: %s:%s (%s, %dB, %s)", regName, repo, manifestRef, ctype, len(body), digest)
+			return
+		}
+		ulog.Warnf("[%s] manifest 镜像源直出失败，回退代理回源 (%s:%s): %v", regName, repo, manifestRef, err)
 	}
 
 	// 加速下载逻辑
@@ -190,6 +203,7 @@ func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
 	// 使用带透明认证的请求方法
 	resp, err := h.client.DoWithAuth(r.Context(), req, repo)
 	if err != nil {
+		ulog.Errorf("[%s] 代理回源失败 (%s %s): %v", regName, r.Method, r.URL.Path, err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
