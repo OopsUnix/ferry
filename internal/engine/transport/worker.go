@@ -24,9 +24,11 @@ type DownloadWorker struct {
 	resourceID string
 	destFile   *os.File
 	policy     config.TransportPolicy
+	// progressCb 分片传输进度回调 (每写入一块即上报字节数, 供实时速率统计)
+	progressCb func(int64)
 }
 
-func NewDownloadWorker(id int, client *http.Client, rp provider.ResourceProvider, resID string, file *os.File, policy config.TransportPolicy) *DownloadWorker {
+func NewDownloadWorker(id int, client *http.Client, rp provider.ResourceProvider, resID string, file *os.File, policy config.TransportPolicy, progressCb func(int64)) *DownloadWorker {
 	return &DownloadWorker{
 		id:         id,
 		client:     client,
@@ -34,6 +36,7 @@ func NewDownloadWorker(id int, client *http.Client, rp provider.ResourceProvider
 		resourceID: resID,
 		destFile:   file,
 		policy:     policy,
+		progressCb: progressCb,
 	}
 }
 
@@ -111,6 +114,9 @@ func (w *DownloadWorker) copyToDest(src io.Reader, offset int64, size int64) (in
 			nw, ew := w.destFile.WriteAt(buf[:limit], offset + totalWritten)
 			if nw > 0 {
 				totalWritten += int64(nw)
+				if w.progressCb != nil {
+					w.progressCb(int64(nw))
+				}
 			}
 			if ew != nil {
 				return totalWritten, ew

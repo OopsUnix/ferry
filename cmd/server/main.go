@@ -41,6 +41,20 @@ func main() {
 	ulog.InitLoggerWithConfig(ulog.LogConfig{Level: cfg.Log.Level, File: cfg.Log.File})
 	ulog.Info("日志系统初始化完成")
 
+	// 4.1 配置热重载: 日志级别订阅 + 启动文件监听
+	config.OnConfigChange(func(oldCfg, newCfg *config.Config) {
+		if oldCfg.Log.Level != newCfg.Log.Level {
+			if err := ulog.SetLogLevel(newCfg.Log.Level); err != nil {
+				ulog.Warnf("热更新日志级别失败: %v", err)
+			} else {
+				ulog.Infof("日志级别已热更新为: %s", newCfg.Log.Level)
+			}
+		}
+	})
+	if err := config.StartConfigHotReload(flags.ConfigPath); err != nil {
+		ulog.Warnf("配置热重载启动失败: %v", err)
+	}
+
 	// 5. SSL 证书校验 (属于工具函数，保留在 utils)
 	isHTTPS := false
 	var certPath, keyPath string
@@ -57,6 +71,7 @@ func main() {
 
 	// 6. 核心调度器初始化
 	dispatcher := internal.NewCoreDispatcher(cfg)
+	config.SubscribeConfigChange(dispatcher)
 	if err := dispatcher.Init(flags.MirrorsPath, flags.Accelerate, isHTTPS, listenAddr); err != nil {
 		ulog.Fatalf("调度器初始化失败: %v", err)
 	}

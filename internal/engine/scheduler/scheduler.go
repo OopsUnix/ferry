@@ -11,10 +11,11 @@ import (
 
 // AdaptiveScheduler 自适应调度器
 type AdaptiveScheduler struct {
-	mu     sync.Mutex
-	policy config.SchedulingPolicy
+	mu        sync.Mutex
+	policy    config.SchedulingPolicy
 	totalSize int64
-	cursor    int64 // 当前已分配到的字节偏移量
+	cursor    int64                     // 当前已分配到的字节偏移量
+	failed    []*model.DownloadRange    // 失败分片回收队列 (优先重发)
 }
 
 func NewAdaptiveScheduler(totalSize int64, policy config.SchedulingPolicy) *AdaptiveScheduler {
@@ -24,10 +25,24 @@ func NewAdaptiveScheduler(totalSize int64, policy config.SchedulingPolicy) *Adap
 	}
 }
 
+// RetryFailedRange 失败分片回收: 插回待发放队列头部, 由空闲 worker 优先重试
+func (s *AdaptiveScheduler) RetryFailedRange(r *model.DownloadRange) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failed = append(s.failed, r)
+}
+
 // GetNextRange 根据节点画像获取下一个分片范围 (Pull-based)
 func (s *AdaptiveScheduler) GetNextRange(perf *model.NodePerformance, sliceSize int64) (*model.DownloadRange, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	// 0. 优先发放失败回收的分片 (换节点重试)
+	if n := len(s.failed); n > 0 {
+		r := s.failed[0]
+		s.failed = s.failed[1:]
+		return r, true
+	}
 
 	if s.cursor >= s.totalSize {
 		return nil, false

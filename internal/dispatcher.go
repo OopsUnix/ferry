@@ -10,6 +10,7 @@ import (
 	"docker-relay-service/internal/registry/api"
 	"docker-relay-service/internal/registry/client"
 	"docker-relay-service/internal/server"
+	ulog "docker-relay-service/internal/utils"
 )
 
 // CoreDispatcher 核心调度器，用于统筹全局服务
@@ -116,6 +117,18 @@ func (c *CoreDispatcher) Init(mirrorsPath string, accelerate bool, isHTTPS bool,
 func (c *CoreDispatcher) ProbeMirrors() {
 	for _, ds := range c.DockerServices {
 		go ds.InitialProbe(context.Background())
+	}
+}
+
+// OnConfigChanged 实现 config.ConfigChangeNotifier：
+// 配置热重载后将新的下载策略推送至各 Registry 引擎 (对新任务生效)
+func (c *CoreDispatcher) OnConfigChanged(oldConfig, newConfig *config.Config) {
+	for reg, ds := range c.DockerServices {
+		if ds == nil {
+			continue
+		}
+		ds.UpdateEnginePolicy(newConfig.Download.Engine)
+		ulog.Debugf("配置热重载: 新策略已推送至 %s 引擎", reg)
 	}
 }
 

@@ -1,16 +1,40 @@
-# IDE
-.idea/
-.vscode/
+# Mac OS
 .DS_Store
+
+# VS Code
+.vscode/
+
+# IntelliJ IDEA
+.idea/
+
+# Maven
+.mvn/
+target/
+
+# Gradle
+.gradle/
+build/
+
+# Node
+node_modules/
 
 # Environments
 .env
 .venv
 
-build/
-cache/
-cert
-test/
-log/
+# reference
+reference/
 
+# Logs
+logs/
+*.log
+
+docs/
+test/
+cache/
+
+# SSL 私钥/证书与本地部署配置 (含敏感信息，禁止入库)
+cert/
+*.crt
+*.key
 config.yaml

@@ -102,6 +102,22 @@ func (ds *DockerService) GetEngineStats() map[string]interface{} {
 	return nil
 }
 
+// UpdateEnginePolicy 配置热重载时将新下载策略推送至底层引擎
+func (ds *DockerService) UpdateEnginePolicy(cfg config.EngineConfig) {
+	if ds.engine != nil {
+		ds.engine.UpdatePolicy(config.NewEnginePolicy(cfg))
+	}
+}
+
+// ReportMirrorPerformance 上报指定镜像源的请求表现 (供外部探测任务与测试注入)
+func (ds *DockerService) ReportMirrorPerformance(url string, bytes int64, duration time.Duration, success bool, reason string) {
+	if ds.engine == nil {
+		return
+	}
+	dp := ds.GetResourceProvider("")
+	ds.engine.ReportWithReason(dp, url, bytes, duration, success, reason)
+}
+
 // AnalyzeImageInventory 触发清单分析
 func (ds *DockerService) AnalyzeImageInventory(ctx context.Context, repository, tag string) {
 	ds.manifestProcessor.ProcessImageRequest(ctx, repository, tag)

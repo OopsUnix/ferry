@@ -98,7 +98,11 @@ func (wb *WeightBalancer) UpdateStats(url string, duration time.Duration, size i
 		s.beta = (s.beta * decay) + 5.0
 		s.alpha = s.alpha * decay
 
-		if p.ConsecutiveFailures >= 2 {
+		// 硬性错误 (认证拒绝 / DNS 不存在 / 证书错误) 立即隔离——
+		// 这类节点短时间内不可能恢复, 隔离期内不再浪费分片与重试
+		if reason == ReasonAuthDenied || reason == ReasonUnavailable {
+			p.DisabledUntil = time.Now().Add(15 * time.Minute)
+		} else if p.ConsecutiveFailures >= 2 {
 			p.DisabledUntil = time.Now().Add(10 * time.Minute)
 		}
 	}
@@ -124,6 +128,11 @@ func (wb *WeightBalancer) SelectNodeForTask(totalSize int64) string {
 
 		// 2. 长期信誉与能力画像过滤
 		if wb.reputation != nil {
+			// 失败冷却期内的节点直接跳过 (探测/传输已确认不可用)
+			if wb.reputation.IsCoolingDown(url) {
+				continue
+			}
+
 			alpha, beta := wb.reputation.GetInitialAlphaBeta(url)
 
 			// 获取节点增强画像 (通过 SelectBestNode 内部读取 reputation 缓存)

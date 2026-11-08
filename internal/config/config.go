@@ -87,7 +87,7 @@ const DefaultConfigTemplate = `server:
     cert_file: server.crt
     key_file: server.key
 log:
-    level: info                                # 日志级别：INFO/DEBUG/WARNING/ERROR
+    level: info                                # 日志级别：TRACE/DEBUG/INFO/WARNING/ERROR
     file: /data/hubp.log                       # 日志文件路径
 download:
     timeout: 30                                # 下载超时时间 (秒)
@@ -145,7 +145,7 @@ func DefaultConfig() *Config {
 			},
 			Engine: EngineConfig{
 				MaxConcurrency: 200,
-				SliceSizeKB:    1024,
+				SliceSizeKB:    4096,
 			},
 		},
 		Relay: RelayBlock{
@@ -222,12 +222,33 @@ func bindEnvVars(v *viper.Viper) {
 
 // Validate 验证配置
 func (c *Config) Validate() error {
-	if c.Server.Port <= 0 || c.Server.Port > 65535 {
-		return fmt.Errorf("无效的服务器端口: %d", c.Server.Port)
+	if c.Server.Port < 1024 || c.Server.Port > 65535 {
+		return fmt.Errorf("无效的服务器端口: %d (允许范围 1024-65535)", c.Server.Port)
+	}
+
+	if c.Download.Timeout < 5 || c.Download.Timeout > 300 {
+		return fmt.Errorf("无效的下载超时时间: %ds (允许范围 5-300 秒)", c.Download.Timeout)
+	}
+
+	if c.Download.RetryCount < 0 || c.Download.RetryCount > 10 {
+		return fmt.Errorf("无效的重试次数: %d (允许范围 0-10)", c.Download.RetryCount)
 	}
 
 	if c.Download.Engine.MaxConcurrency <= 0 {
 		return fmt.Errorf("最大并发数必须大于0")
+	}
+
+	// 调度位图分片大小允许范围 256KB - 100MB (决定调度与对冲粒度)
+	if kb := c.Download.Engine.SliceSizeKB; kb != 0 && (kb < 256 || kb > 102400) {
+		return fmt.Errorf("无效的调度分片大小: %dKB (允许范围 256KB-100MB)", kb)
+	}
+
+	// 各镜像源固定分片大小: 0 表示自适应，否则必须在 1MB - 100MB 之间
+	const minChunk, maxChunk = int64(1024 * 1024), int64(100 * 1024 * 1024)
+	for _, m := range c.Relay.Mirror {
+		if m.ChunkSize != 0 && (m.ChunkSize < minChunk || m.ChunkSize > maxChunk) {
+			return fmt.Errorf("镜像源 %s 的分片大小无效: %d (0 表示自适应，或允许范围 1MB-100MB)", m.Name, m.ChunkSize)
+		}
 	}
 
 	totalMirrorConcurrency := 0

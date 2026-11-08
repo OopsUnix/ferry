@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"docker-relay-service/internal/monitoring"
 	ulog "docker-relay-service/internal/utils"
 )
 
@@ -83,13 +84,19 @@ func (sm *StorageManager) GetCachePath(id string) string {
 }
 
 // CheckExistence 检查资源是否已完全缓存
+// 注意: 引擎会预先将文件 Truncate 到全尺寸 (预分配), 因此仅凭 size 相等无法区分
+// "下载完成" 与 "预分配占位"。以 .meta 位图文件为标记: 存在即代表下载未完成。
 func (sm *StorageManager) CheckExistence(id string, expectedSize int64) bool {
 	path := sm.GetCachePath(id)
+	if _, err := os.Stat(path + ".meta"); err == nil {
+		return false // 位图仍在, 下载未完成 (或失败残留)
+	}
+
 	info, err := os.Stat(path)
 	if err != nil {
 		return false
 	}
-	
+
 	exists := info.Size() == expectedSize
 	if exists {
 		sm.MarkUsed(id)
@@ -139,6 +146,10 @@ func (sm *StorageManager) scanCache() {
 			filename := filepath.Base(path)
 			// 如果文件名是 64 位哈希值，则尝试还原成 ID
 			if len(filename) == 64 {
+				// 带位图文件的条目是未完成的预分配占位, 不可作为有效缓存
+				if _, err := os.Stat(path + ".meta"); err == nil {
+					return nil
+				}
 				id := "sha256:" + filename
 				sm.RegisterEntry(id, info.Size())
 			}
@@ -156,12 +167,14 @@ func (sm *StorageManager) evictIfNecessary() {
 	for currentSize > sm.maxSize && sm.lru.Len() > 0 {
 		el := sm.lru.Back()
 		entry := el.Value.(*cacheEntry)
-		
+
 		ulog.Infof("LRU 淘汰: 清理缓存文件 %s (%s)", entry.id, ulog.FormatBytes(entry.size))
 		os.Remove(entry.path)
-		
+
 		currentSize -= entry.size
 		delete(sm.entries, entry.id)
 		sm.lru.Remove(el)
 	}
+
+	monitoring.SetCacheMetrics(currentSize, sm.lru.Len())
 }

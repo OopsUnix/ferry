@@ -7,6 +7,7 @@ import (
 	"io"
 	"time"
 
+	"docker-relay-service/internal/config"
 	"docker-relay-service/internal/engine/model"
 	"docker-relay-service/internal/engine/provider"
 )
@@ -27,6 +28,9 @@ type DownloadEngine interface {
 
 	// GetStats 获取全局性能统计
 	GetStats() map[string]interface{}
+
+	// UpdatePolicy 配置热重载时更新引擎策略 (新任务生效)
+	UpdatePolicy(p *config.EnginePolicy)
 
 	// Close 优雅关闭引擎，释放资源
 	Close() error

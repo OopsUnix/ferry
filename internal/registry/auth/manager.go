@@ -27,7 +27,12 @@ type AuthManager struct {
 	mu     sync.RWMutex
 	tokens map[string]*TokenEntry
 	client *http.Client
+
+	failMu    sync.Mutex
+	failures  map[string]time.Time // token 端点失败冷却表: 最近一次失败时间
 }
+
+const tokenFailCooldown = 60 * time.Second // 端点失败后的冷却期, 期间快速失败不再发起网络请求
 
 // NewAuthManager 创建认证管理器
 func NewAuthManager(client *http.Client) *AuthManager {
@@ -35,9 +40,39 @@ func NewAuthManager(client *http.Client) *AuthManager {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
 	return &AuthManager{
-		tokens: make(map[string]*TokenEntry),
-		client: client,
+		tokens:   make(map[string]*TokenEntry),
+		client:   client,
+		failures: make(map[string]time.Time),
 	}
+}
+
+// isCoolingDown 判断 token 端点是否处于失败冷却期。
+// 不可达端点 (如被墙的 auth.docker.io) 的网络超时可达 30s, 若不冷却,
+// 每次分片请求都会重新等待一轮超时, 造成传输并发计数虚高与首字节延迟。
+func (am *AuthManager) isCoolingDown(key string) bool {
+	am.failMu.Lock()
+	defer am.failMu.Unlock()
+	if t, ok := am.failures[key]; ok {
+		if time.Since(t) < tokenFailCooldown {
+			return true
+		}
+		delete(am.failures, key) // 冷却期已过, 清除旧记录
+	}
+	return false
+}
+
+// markFailure 标记端点失败进入冷却期
+func (am *AuthManager) markFailure(key string) {
+	am.failMu.Lock()
+	am.failures[key] = time.Now()
+	am.failMu.Unlock()
+}
+
+// clearFailure 端点请求成功后清除冷却记录
+func (am *AuthManager) clearFailure(key string) {
+	am.failMu.Lock()
+	delete(am.failures, key)
+	am.failMu.Unlock()
 }
 
 // GetTokenKey 生成统一的缓存 Key
@@ -95,6 +130,11 @@ func (am *AuthManager) FetchToken(ctx context.Context, registry, realm, service,
 		}
 	}
 
+	// 失败冷却: 不可达端点快速失败, 避免每个分片请求都重新等待一整轮网络超时
+	if am.isCoolingDown(key) {
+		return "", fmt.Errorf("token endpoint cooling down (recent failure): %s", realm)
+	}
+
 	ulog.Infof("正在为 %s 获取新 Token (Service: %s, Scope: %s)", registry, service, scope)
 
 	q := url.Values{}
@@ -114,11 +154,13 @@ func (am *AuthManager) FetchToken(ctx context.Context, registry, realm, service,
 
 	resp, err := am.client.Do(req)
 	if err != nil {
+		am.markFailure(key)
 		return "", fmt.Errorf("token request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode/100 != 2 {
+		am.markFailure(key)
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return "", fmt.Errorf("token request failed with status %d: %s", resp.StatusCode, string(b))
 	}
@@ -140,6 +182,8 @@ func (am *AuthManager) FetchToken(ctx context.Context, registry, realm, service,
 	if token == "" {
 		return "", errors.New("no token in response")
 	}
+
+	am.clearFailure(key)
 
 	expiresIn := tok.ExpiresIn
 	if expiresIn <= 0 {

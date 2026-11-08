@@ -19,6 +19,7 @@ import (
 	"docker-relay-service/internal/engine/scheduler"
 	"docker-relay-service/internal/engine/storage"
 	"docker-relay-service/internal/engine/transport"
+	"docker-relay-service/internal/monitoring"
 	ulog "docker-relay-service/internal/utils"
 )
 
@@ -26,9 +27,13 @@ import (
 type DefaultEngine struct {
 	storageMgr *storage.StorageManager
 	reputation *scheduler.ReputationStore
-	policy     *config.EnginePolicy
+	policy     atomic.Pointer[config.EnginePolicy]
 	httpClient *http.Client
 	mu         sync.Mutex
+
+	// 同资源并发互斥: 避免两个下载池同时写同一 cachePath 文件与位图
+	inflightMu sync.Mutex
+	inflight   map[string]*inflightEntry
 
 	// 监控指标 - 中继加速 (仅限从上游下载)
 	currentSpeed    atomic.Int64 // 当前瞬时速率 (字节/秒)
@@ -40,10 +45,14 @@ type DefaultEngine struct {
 	globalTotalBytes      atomic.Int64
 	lastSampleGlobalBytes int64
 
-	activeWorkers atomic.Int64 // 实时活跃并发数
+	activeWorkers atomic.Int64 // 正在执行分片传输的连接数 (与吞吐速率同口径, 由传输层在真实收发期间增减)
 }
 
-// NewDownloadEngine 根据配置初始化下载引擎
+// inflightEntry 记录一个进行中的资源下载, done 在下载结束时关闭
+type inflightEntry struct {
+	done chan struct{}
+}
+
 func NewDownloadEngine(cacheDir string, cacheSizeMB int, cfg config.EngineConfig) (*DefaultEngine, error) {
 	sm, err := storage.NewStorageManager(cacheDir, cacheSizeMB)
 	if err != nil {
@@ -59,11 +68,12 @@ func NewDownloadEngine(cacheDir string, cacheSizeMB int, cfg config.EngineConfig
 	// 初始化传输层客户端 (使用策略参数)
 	httpClient := &http.Client{
 		Transport: &http.Transport{
-			MaxIdleConns:        policy.Transport.MaxIdleConns,
-			MaxIdleConnsPerHost: policy.Transport.MaxIdleConnsPerHost,
-			IdleConnTimeout:     policy.Transport.IdleConnTimeout,
-			DisableCompression:  true,
-			ForceAttemptHTTP2:   true,
+			MaxIdleConns:          policy.Transport.MaxIdleConns,
+			MaxIdleConnsPerHost:   policy.Transport.MaxIdleConnsPerHost,
+			IdleConnTimeout:       policy.Transport.IdleConnTimeout,
+			ResponseHeaderTimeout: 10 * time.Second, // 响应头超时: 慢/挂起源快速失败换节点, 避免活跃连接长期虚挂
+			DisableCompression:    true,
+			ForceAttemptHTTP2:     true,
 		},
 		Timeout: policy.Transport.Timeout,
 	}
@@ -71,9 +81,10 @@ func NewDownloadEngine(cacheDir string, cacheSizeMB int, cfg config.EngineConfig
 	e := &DefaultEngine{
 		storageMgr: sm,
 		reputation: rep,
-		policy:     policy,
 		httpClient: httpClient,
+		inflight:   make(map[string]*inflightEntry),
 	}
+	e.policy.Store(policy)
 
 	// 启动速率采样协程
 	go e.speedSamplerLoop()
@@ -86,6 +97,8 @@ func (e *DefaultEngine) speedSamplerLoop() {
 	defer ticker.Stop()
 
 	for range ticker.C {
+		policy := e.policy.Load()
+
 		// 1. 更新中继加速速率 (EWMA)
 		currentTotal := e.totalBytes.Load()
 		delta := currentTotal - e.lastSampleBytes
@@ -93,7 +106,7 @@ func (e *DefaultEngine) speedSamplerLoop() {
 
 		oldSpeed := e.currentSpeed.Load()
 		// 使用策略中的平滑因子
-		smooth := e.policy.Reputation.EWMASmoothFactor
+		smooth := policy.Reputation.EWMASmoothFactor
 		newSpeed := int64(float64(oldSpeed)*smooth + float64(delta)*(1.0-smooth))
 		e.currentSpeed.Store(newSpeed)
 
@@ -129,9 +142,95 @@ func (e *DefaultEngine) Submit(ctx context.Context, rp provider.ResourceProvider
 	return e.DownloadAndStream(ctx, rp, resourceID, io.Discard)
 }
 
+// waitInflight 同资源互斥: 若该资源已在下载中, 等待先行者完成后再走正常流程
+// (成功则直接命中缓存; 失败则由当前请求重新发起下载)。返回 true 表示可以继续。
+func (e *DefaultEngine) waitInflight(ctx context.Context, resourceID string) bool {
+	e.inflightMu.Lock()
+	inf, exists := e.inflight[resourceID]
+	if !exists {
+		inf = &inflightEntry{done: make(chan struct{})}
+		e.inflight[resourceID] = inf
+		e.inflightMu.Unlock()
+		return true // 当前请求持有下载权
+	}
+	e.inflightMu.Unlock()
+
+	ulog.Infof("资源下载进行中, 等待先行者完成: %s", resourceID[:min(12, len(resourceID))])
+	select {
+	case <-inf.done:
+		return true // 先行者已结束 (无论成败), 由调用方按缓存状态决定后续
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// releaseInflight 释放资源下载权并唤醒等待者
+func (e *DefaultEngine) releaseInflight(resourceID string) {
+	e.inflightMu.Lock()
+	if inf, ok := e.inflight[resourceID]; ok {
+		delete(e.inflight, resourceID)
+		close(inf.done)
+	}
+	e.inflightMu.Unlock()
+}
+
 func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.ResourceProvider, resourceID string, writer io.Writer) error {
-	// 使用包装器统计发往客户端的全局流量
-	cw := &countingWriter{Writer: writer, count: &e.globalTotalBytes}
+	// 同一资源并发请求合并为一次上游下载 (避免双写 cachePath 与位图竞争)
+	if !e.waitInflight(ctx, resourceID) {
+		return ctx.Err()
+	}
+
+	// 使用包装器统计发往客户端的全局流量, 并叠加弹性输出:
+	// 客户端断开后自动切换为丢弃模式, 上游下载转入后台继续完成并入缓存
+	cw := &resilientWriter{inner: &countingWriter{Writer: writer, count: &e.globalTotalBytes}}
+
+	doneCh := make(chan error, 1)
+
+	// 下载主体使用独立上下文: 不随客户端断开而取消 (断点续传位图持续落盘)
+	gCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+
+	go func() {
+		defer cancel()
+		defer e.releaseInflight(resourceID)
+		doneCh <- e.runDownload(gCtx, rp, resourceID, cw)
+	}()
+
+	select {
+	case err := <-doneCh:
+		return err
+	case <-ctx.Done():
+		// 客户端已断开: 下载在后台继续, singleflight 由后台协程释放
+		return ctx.Err()
+	}
+}
+
+// runDownload 下载主体: 元数据 → 缓存判定 → 分片并发 → 流式合并 → 校验入库
+// resilientWriter 弹性输出器: 底层 writer 出错 (如客户端断开) 后自动切换为
+// 丢弃模式假装写入成功, 保证上游合并流程不中断、缓存得以完整落盘
+type resilientWriter struct {
+	mu    sync.Mutex
+	inner io.Writer
+}
+
+func (rw *resilientWriter) Write(p []byte) (int, error) {
+	rw.mu.Lock()
+	defer rw.mu.Unlock()
+	if rw.inner == nil {
+		return len(p), nil // 丢弃模式
+	}
+	n, err := rw.inner.Write(p)
+	if err != nil {
+		rw.inner = nil
+		ulog.Warnf("客户端输出中断, 下载转入后台继续: %v", err)
+		return len(p), nil
+	}
+	return n, nil
+}
+
+func (e *DefaultEngine) runDownload(ctx context.Context, rp provider.ResourceProvider, resourceID string, writer io.Writer) error {
+
+	defer monitoring.IncActiveDownloads()()
+	startTime := time.Now()
 
 	// 1. 获取元数据
 	meta, err := rp.GetMetadata(ctx, resourceID)
@@ -142,13 +241,16 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 	// 2. 检查缓存 (CAS)
 	if e.storageMgr.CheckExistence(resourceID, meta.Size) {
 		ulog.Infof("命中全局 CAS 缓存: %s", resourceID[:12])
+		monitoring.IncCacheHits()
 		f, err := os.Open(e.storageMgr.GetCachePath(resourceID))
 		if err == nil {
 			defer f.Close()
-			_, err = io.Copy(cw, f)
+			_, err = io.Copy(writer, f)
 			return err
 		}
 	}
+	monitoring.IncCacheMisses()
+	startUpstreamBytes := e.totalBytes.Load()
 
 	// 3. 准备下载环境
 	cachePath := e.storageMgr.GetCachePath(resourceID)
@@ -160,19 +262,22 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 
 	// 动态计算切片大小 (自适应算法)
 	// 理想目标是将文件切成 32-64 个分片以平衡并发度与管理开销
-	sliceSize := e.policy.Scheduling.MinSliceSize
-	if meta.Size > e.policy.Scheduling.MinSliceSize*32 {
+	policy := e.policy.Load()
+	sliceSize := policy.Scheduling.MinSliceSize
+	if meta.Size > policy.Scheduling.MinSliceSize*32 {
 		idealSize := meta.Size / 32
 		// 按 1MB 向上取整
 		mb := int64(1024 * 1024)
 		sliceSize = ((idealSize + mb - 1) / mb) * mb
-		if sliceSize > e.policy.Scheduling.MaxSliceSize {
-			sliceSize = e.policy.Scheduling.MaxSliceSize
+		if sliceSize > policy.Scheduling.MaxSliceSize {
+			sliceSize = policy.Scheduling.MaxSliceSize
 		}
 	}
 	numChunks := int((meta.Size + sliceSize - 1) / sliceSize)
 
-	ulog.Debugf("🧩 Blob Partitioning Strategy (%s): Total %s, SliceSize: %d KB, Total Slices: %d",
+	ulog.Infof("开始下载 Blob 分片 (%s): 大小 %s, 自适应分片 %s, 共 %d 片",
+		resourceID[:12], ulog.FormatBytes(meta.Size), ulog.FormatBytes(sliceSize), numChunks)
+	ulog.Tracef("🧩 Blob Partitioning Strategy (%s): Total %s, SliceSize: %d KB, Total Slices: %d",
 		resourceID[:12], ulog.FormatBytes(meta.Size), sliceSize/1024, numChunks)
 
 	bitmap, err := storage.NewBitmap(metaPath, numChunks)
@@ -187,7 +292,7 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 	}
 
 	balancer := scheduler.NewWeightBalancer(rp.GetModule(), nodes, e.reputation)
-	sch := scheduler.NewAdaptiveScheduler(meta.Size, e.policy.Scheduling)
+	sch := scheduler.NewAdaptiveScheduler(meta.Size, policy.Scheduling)
 	// 断点续传初始化
 	firstUnfinished := 0
 	for i := 0; i < numChunks; i++ {
@@ -210,8 +315,8 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 
 	// 6. 启动 Worker 池
 	pool := transport.NewWorkerPool(
-		e.policy.Transport.MaxConcurrency,
-		e.policy.Transport,
+		policy.Transport.MaxConcurrency,
+		policy.Transport,
 		e.httpClient,
 		balancer,
 		sch,
@@ -219,7 +324,7 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 		resourceID,
 		f,
 		func(offset int, size int64) {
-			e.totalBytes.Add(size)
+			// 字节统计已由 onProgress 流式入账, 此处仅负责位图标记与合并通知
 			startIdx := offset / int(sliceSize)
 			endIdx := (offset + int(size) - 1) / int(sliceSize)
 			for i := startIdx; i <= endIdx; i++ {
@@ -227,10 +332,15 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 			}
 			merger.NotifyChunkDone()
 		},
-		func(delta int32) {
-			e.activeWorkers.Add(int64(delta))
-		},
-	)
+			func(delta int32) {
+				e.activeWorkers.Add(int64(delta))
+			},
+			// 实时字节进度: 分片传输中流式上报, 保证上游速率统计与真实数据流动同步
+			// (原实现仅在分片完成时整片入账, 传输等待期间速率会虚假归零)
+			func(delta int64) {
+				e.totalBytes.Add(delta)
+			},
+		)
 	pool.SetSliceSize(sliceSize)
 
 	gCtx, cancel := context.WithCancel(ctx)
@@ -251,22 +361,28 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 
 	go func() {
 		defer wg.Done()
-		streamErr = merger.StreamTo(gCtx, cw)
+		streamErr = merger.StreamTo(gCtx, writer)
 	}()
 
 	wg.Wait()
 
 	if downloadErr != nil {
+		monitoring.ObserveDownload(false, time.Since(startTime), 0)
 		return fmt.Errorf("download error: %w", downloadErr)
 	}
 	if streamErr != nil {
+		monitoring.ObserveDownload(false, time.Since(startTime), 0)
 		return fmt.Errorf("streaming error: %w", streamErr)
 	}
 
 	actualHash := merger.GetHash()
 	if meta.Checksum != "" && actualHash != meta.Checksum {
+		monitoring.ObserveDownload(false, time.Since(startTime), 0)
 		return fmt.Errorf("checksum mismatch: expected %s, got %s", meta.Checksum, actualHash)
 	}
+
+	monitoring.ObserveDownload(true, time.Since(startTime), meta.Size)
+	monitoring.AddDownloadBytes(e.totalBytes.Load() - startUpstreamBytes)
 
 	os.Remove(metaPath)
 	e.storageMgr.RegisterEntry(resourceID, meta.Size)
@@ -315,4 +431,15 @@ func (e *DefaultEngine) Close() error {
 		return e.reputation.Close()
 	}
 	return nil
+}
+
+// UpdatePolicy 热更新引擎策略：对新提交的下载任务生效，不影响进行中的任务
+// (每个下载任务在启动时对策略取值快照)。配置热重载时由调度器调用。
+func (e *DefaultEngine) UpdatePolicy(p *config.EnginePolicy) {
+	if p == nil {
+		return
+	}
+	e.policy.Store(p)
+	ulog.Infof("引擎策略已热更新: 并发 %d, 重试 %d 次, 超时 %v",
+		p.Transport.MaxConcurrency, p.Transport.MaxRetries, p.Transport.Timeout)
 }

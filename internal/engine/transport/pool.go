@@ -17,6 +17,7 @@ import (
 	"docker-relay-service/internal/engine/model"
 	"docker-relay-service/internal/engine/provider"
 	"docker-relay-service/internal/engine/scheduler"
+	"docker-relay-service/internal/monitoring"
 	ulog "docker-relay-service/internal/utils"
 )
 
@@ -39,15 +40,17 @@ type WorkerPool struct {
 	resourceID     string
 	destFile       *os.File
 	onChunkDone    func(index int, size int64)
-	onWorkerCount  func(delta int32)
+	onWorkerCount  func(delta int32) // 活跃传输连接数增减回调 (由 executeWithRetry 在真实传输期间调用)
+	onProgress     func(int64)       // 分片传输字节进度回调 (实时, 供上游速率统计)
 	sliceSize      int64
 
 	// 状态管理
-	mu          sync.Mutex
-	activeTasks map[int64]*ActiveTask // Key: Start Offset
-	completed   map[int64]bool        // Key: Start Offset
-	rangeLocks  map[int64]*sync.Mutex // Key: Start Offset (分片级写锁)
-	hedgeCount  int32
+	mu            sync.Mutex
+	activeTasks   map[int64]*ActiveTask // Key: Start Offset
+	completed     map[int64]bool        // Key: Start Offset
+	rangeLocks    map[int64]*sync.Mutex // Key: Start Offset (分片级写锁)
+	failedRounds  map[int64]int         // Key: Start Offset (分片全量重试轮数)
+	hedgeCount    int32
 }
 
 func NewWorkerPool(
@@ -61,6 +64,7 @@ func NewWorkerPool(
 	file *os.File,
 	cb func(int, int64),
 	onWorkerCount func(int32),
+	onProgress func(int64),
 ) *WorkerPool {
 	return &WorkerPool{
 		maxConcurrency: maxConcurrency,
@@ -73,9 +77,11 @@ func NewWorkerPool(
 		destFile:       file,
 		onChunkDone:    cb,
 		onWorkerCount:  onWorkerCount,
-		activeTasks:    make(map[int64]*ActiveTask),
-		completed:      make(map[int64]bool),
-		rangeLocks:     make(map[int64]*sync.Mutex),
+		onProgress:     onProgress,
+		activeTasks:   make(map[int64]*ActiveTask),
+		completed:     make(map[int64]bool),
+		rangeLocks:    make(map[int64]*sync.Mutex),
+		failedRounds:  make(map[int64]int),
 	}
 }
 
@@ -116,11 +122,10 @@ func (p *WorkerPool) Start(ctx context.Context) error {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-			if p.onWorkerCount != nil {
-				p.onWorkerCount(1)
-				defer p.onWorkerCount(-1)
-			}
-			worker := NewDownloadWorker(workerID, p.client, p.provider, p.resourceID, p.destFile, p.policy)
+			// 活跃连接计数不在此处维护: worker goroutine 在空转领任务/重试退避/
+			// 等待慢源超时时并无数据流动, 若按存活期计数会与吞吐速率长期不一致
+			// (速率已归零而并发数仍高挂)。真实计数见 executeWithRetry。
+			worker := NewDownloadWorker(workerID, p.client, p.provider, p.resourceID, p.destFile, p.policy, p.onProgress)
 
 			for {
 				select {
@@ -141,8 +146,9 @@ func (p *WorkerPool) Start(ctx context.Context) error {
 					}
 					p.mu.Unlock()
 
+					ulog.Tracef("分片分配 [%d-%d] → %s (Worker #%d)", dr.Start, dr.End, bestNode, workerID)
 					err := p.executeWithRetry(ctxChild, worker, bestNode, dr)
-					
+
 					p.mu.Lock()
 					delete(p.activeTasks, dr.Start)
 					p.mu.Unlock()
@@ -151,15 +157,28 @@ func (p *WorkerPool) Start(ctx context.Context) error {
 						p.mu.Lock()
 						done := p.completed[dr.Start]
 						p.mu.Unlock()
-						
+
 						if done {
 							continue
 						}
 
-						ulog.Errorf("分片下载失败 [%d-%d]: %v", dr.Start, dr.End, err)
-						errCh <- err
-						cancel()
-						return
+						// 分片失败不立即终止全局下载: 慢/坏源环境下一个坑源
+						// 连败 3 次不应作废其余已完成的分片。该分片插回复用队列
+						// 由空闲 worker 换节点重试 (executeWithRetry 内部已尝试 3 个节点)。
+						// 仅当同一分片多轮彻底穷尽后才判定失败终止全局。
+						p.mu.Lock()
+						p.failedRounds[dr.Start]++
+						rounds := p.failedRounds[dr.Start]
+						p.mu.Unlock()
+
+						ulog.Errorf("分片下载失败 [%d-%d] (第 %d 轮): %v", dr.Start, dr.End, rounds, err)
+						if rounds >= 3 {
+							errCh <- err
+							cancel()
+							return
+						}
+						p.scheduler.RetryFailedRange(dr)
+						continue
 					}
 				}
 			}
@@ -213,11 +232,7 @@ func (p *WorkerPool) monitorHedging(ctx context.Context) {
 					task.Range.Start, task.Range.End, task.MirrorURL, fastest, p95.Truncate(time.Millisecond))
 				
 				go func(t *ActiveTask, node string) {
-					if p.onWorkerCount != nil {
-						p.onWorkerCount(1)
-						defer p.onWorkerCount(-1)
-					}
-					worker := NewDownloadWorker(-1, p.client, p.provider, p.resourceID, p.destFile, p.policy)
+					worker := NewDownloadWorker(-1, p.client, p.provider, p.resourceID, p.destFile, p.policy, p.onProgress)
 					_ = p.executeWithRetry(ctx, worker, node, t.Range)
 				}(task, fastest)
 			}
@@ -241,7 +256,7 @@ func (p *WorkerPool) executeWithRetry(ctx context.Context, w *DownloadWorker, no
 		if i > 0 {
 			currentNode = p.balancer.SelectNodeForTask(p.scheduler.TotalSize())
 			delay := time.Duration(math.Pow(p.policy.BackoffBase, float64(i-1))) * p.policy.RetryDelay
-			
+
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -249,9 +264,22 @@ func (p *WorkerPool) executeWithRetry(ctx context.Context, w *DownloadWorker, no
 			}
 		}
 
+		// 活跃连接计数: 仅在真实执行分片传输期间生效 (Execute 前后)。
+		// 这保证统计口径与吞吐速率一致: 无数据流动的重试退避/超时等待不计入,
+		// 速率归零后计数随当前连接超时/结束同步回落, 不会长期虚高。
+		if p.onWorkerCount != nil {
+			p.onWorkerCount(1)
+		}
 		res, err := w.Execute(ctx, currentNode, r)
-		
+		if p.onWorkerCount != nil {
+			p.onWorkerCount(-1)
+		}
+
 		if err == nil {
+			monitoring.ObserveMirrorRequest(currentNode, true, res.Duration)
+			ulog.Tracef("分片下载成功 [%d-%d] via %s (%s, 耗时 %v)",
+				r.Start, r.End, currentNode, ulog.FormatBytes(res.Size), res.Duration.Truncate(time.Millisecond))
+
 			rangeLock.Lock()
 			p.mu.Lock()
 			alreadyDone := p.completed[r.Start]
@@ -278,11 +306,16 @@ func (p *WorkerPool) executeWithRetry(ctx context.Context, w *DownloadWorker, no
 			reason = scheduler.ReasonRateLimit
 		} else if strings.Contains(errStr, scheduler.ReasonAuthDenied) || strings.Contains(errStr, "401") || strings.Contains(errStr, "403") {
 			reason = scheduler.ReasonAuthDenied
+		} else if strings.Contains(errStr, "no such host") || strings.Contains(errStr, "x509") ||
+			strings.Contains(errStr, "certificate") || strings.Contains(errStr, "connection refused") {
+			// DNS 不存在 / 证书错误 / 端口拒绝: 硬性不可达, 调度器将立即隔离该节点
+			reason = scheduler.ReasonUnavailable
 		} else if strings.Contains(errStr, "timeout") || strings.Contains(errStr, "deadline") || strings.Contains(errStr, "canceled") {
 			reason = scheduler.ReasonTimeout
 		}
 
 		p.balancer.UpdateStats(currentNode, 0, 0, false, reason)
+		monitoring.ObserveMirrorRequest(currentNode, false, 0)
 
 		p.mu.Lock()
 		doneByOthers := p.completed[r.Start]

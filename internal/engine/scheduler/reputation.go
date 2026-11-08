@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"docker-relay-service/internal/config"
+	"docker-relay-service/internal/monitoring"
 )
 
 const (
@@ -19,6 +20,7 @@ const (
 	ReasonRateLimit        = "ERR_RATE_LIMIT"
 	ReasonAuthDenied       = "ERR_AUTH_DENIED"
 	ReasonTimeout          = "ERR_TIMEOUT"
+	ReasonUnavailable      = "ERR_UNAVAILABLE" // DNS 不存在 / 证书错误 / 连接拒绝等硬性不可达
 )
 
 // NodeReputation 节点长期信誉记录
@@ -168,7 +170,21 @@ func (s *ReputationStore) ReportWithReason(module string, url string, bytes int6
 		}
 	}
 
+	// 同步熔断器状态到 Prometheus 指标
+	monitoring.SetCircuitBreakerStatus(url, s.breakerStatusOf(n))
+
 	s.dirty = true
+}
+
+// breakerStatusOf 根据节点画像推导熔断器状态值
+func (s *ReputationStore) breakerStatusOf(n *NodeReputation) float64 {
+	if !n.BackoffUntil.IsZero() && n.BackoffUntil.After(time.Now()) {
+		return monitoring.BreakerOpen
+	}
+	if !n.SupportsRange {
+		return monitoring.BreakerHalfOpen
+	}
+	return monitoring.BreakerClosed
 }
 
 // SampleNodes 遍历所有节点进行速率采样
@@ -211,6 +227,18 @@ func (s *ReputationStore) CanHandleTask(url string, totalSize int64) bool {
 	}
 
 	return false
+}
+
+// IsCoolingDown 判断节点是否处于失败冷却期 (backoff), 冷却期内调度器不应分配任何任务
+func (s *ReputationStore) IsCoolingDown(url string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	n, ok := s.nodes[url]
+	if !ok {
+		return false
+	}
+	return !n.BackoffUntil.IsZero() && n.BackoffUntil.After(time.Now())
 }
 
 // GetInitialAlphaBeta 获取调度先验值

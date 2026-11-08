@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"docker-relay-service/frontend"
+	"docker-relay-service/internal/monitoring"
 	"docker-relay-service/internal/registry/service"
 )
 
@@ -30,6 +31,7 @@ func (h *AdminHandler) SetupAdminRoutes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", h.handleRoot)       // 根路径显示监控 UI
 	mux.HandleFunc("/stats", h.handleStats) // 统计 API
+	mux.Handle("/metrics", monitoring.Handler())
 	mux.HandleFunc("/health", h.handleHealth)
 	return mux
 }
@@ -85,14 +87,17 @@ func (h *AdminHandler) handleStats(w http.ResponseWriter, r *http.Request) {
 
 		// 累加并提取全局统计指标
 		if total, ok := engineStats["total"].(map[string]interface{}); ok {
-			if v, ok := total["active_workers"].(int32); ok {
+			// active_workers/current_speed/total_bytes 可能是 int64 或 int32 (atomic.Load 返回值)
+			if v, ok := total["active_workers"].(int64); ok {
+				totalActiveWorkers += int(v)
+			} else if v, ok := total["active_workers"].(int32); ok {
 				totalActiveWorkers += int(v)
 			} else if v, ok := total["active_workers"].(int); ok {
 				totalActiveWorkers += v
 			} else if v, ok := total["active_workers"].(float64); ok {
 				totalActiveWorkers += int(v)
 			}
-			
+
 			if v, ok := total["current_speed"].(int64); ok {
 				totalCurrentSpeed += float64(v)
 			} else if v, ok := total["current_speed"].(float64); ok {
