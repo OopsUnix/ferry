@@ -8,9 +8,9 @@ import (
 	"net/http"
 	"strings"
 
-	"docker-relay-service/internal/engine/model"
-	"docker-relay-service/internal/registry/client"
-	ulog "docker-relay-service/internal/utils"
+	"github.com/oopsunix/ferry/internal/engine/model"
+	"github.com/oopsunix/ferry/internal/registry/client"
+	ulog "github.com/oopsunix/ferry/internal/utils"
 )
 
 // DockerResourceProvider 适配 Docker 镜像协议

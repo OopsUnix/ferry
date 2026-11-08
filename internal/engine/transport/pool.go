@@ -13,12 +13,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"docker-relay-service/internal/config"
-	"docker-relay-service/internal/engine/model"
-	"docker-relay-service/internal/engine/provider"
-	"docker-relay-service/internal/engine/scheduler"
-	"docker-relay-service/internal/monitoring"
-	ulog "docker-relay-service/internal/utils"
+	"github.com/oopsunix/ferry/internal/config"
+	"github.com/oopsunix/ferry/internal/engine/model"
+	"github.com/oopsunix/ferry/internal/engine/provider"
+	"github.com/oopsunix/ferry/internal/engine/scheduler"
+	"github.com/oopsunix/ferry/internal/monitoring"
+	ulog "github.com/oopsunix/ferry/internal/utils"
 )
 
 // ActiveTask 描述一个正在进行的下载任务

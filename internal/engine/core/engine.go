@@ -14,13 +14,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"docker-relay-service/internal/config"
-	"docker-relay-service/internal/engine/provider"
-	"docker-relay-service/internal/engine/scheduler"
-	"docker-relay-service/internal/engine/storage"
-	"docker-relay-service/internal/engine/transport"
-	"docker-relay-service/internal/monitoring"
-	ulog "docker-relay-service/internal/utils"
+	"github.com/oopsunix/ferry/internal/config"
+	"github.com/oopsunix/ferry/internal/engine/provider"
+	"github.com/oopsunix/ferry/internal/engine/scheduler"
+	"github.com/oopsunix/ferry/internal/engine/storage"
+	"github.com/oopsunix/ferry/internal/engine/transport"
+	"github.com/oopsunix/ferry/internal/monitoring"
+	ulog "github.com/oopsunix/ferry/internal/utils"
 )
 
 // DefaultEngine 默认下载引擎实现

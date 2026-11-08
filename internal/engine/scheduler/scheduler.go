@@ -5,8 +5,8 @@ package scheduler
 import (
 	"sync"
 
-	"docker-relay-service/internal/config"
-	"docker-relay-service/internal/engine/model"
+	"github.com/oopsunix/ferry/internal/config"
+	"github.com/oopsunix/ferry/internal/engine/model"
 )
 
 // AdaptiveScheduler 自适应调度器

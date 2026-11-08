@@ -7,9 +7,9 @@ import (
 	"io"
 	"time"
 
-	"docker-relay-service/internal/config"
-	"docker-relay-service/internal/engine/model"
-	"docker-relay-service/internal/engine/provider"
+	"github.com/oopsunix/ferry/internal/config"
+	"github.com/oopsunix/ferry/internal/engine/model"
+	"github.com/oopsunix/ferry/internal/engine/provider"
 )
 
 // DownloadEngine 下载引擎核心接口

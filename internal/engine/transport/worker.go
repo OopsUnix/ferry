@@ -10,10 +10,10 @@ import (
 	"os"
 	"time"
 
-	"docker-relay-service/internal/config"
-	"docker-relay-service/internal/engine/model"
-	"docker-relay-service/internal/engine/provider"
-	"docker-relay-service/internal/engine/scheduler"
+	"github.com/oopsunix/ferry/internal/config"
+	"github.com/oopsunix/ferry/internal/engine/model"
+	"github.com/oopsunix/ferry/internal/engine/provider"
+	"github.com/oopsunix/ferry/internal/engine/scheduler"
 )
 
 // DownloadWorker 下载工作者

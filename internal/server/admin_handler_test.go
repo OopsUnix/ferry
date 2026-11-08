@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"docker-relay-service/internal/config"
-	"docker-relay-service/internal/registry/service"
+	"github.com/oopsunix/ferry/internal/config"
+	"github.com/oopsunix/ferry/internal/registry/service"
 )
 
 func newTestDockerService(t *testing.T, cacheDir string) *service.DockerService {

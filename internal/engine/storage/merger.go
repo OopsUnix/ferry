@@ -10,7 +10,7 @@ import (
 	"os"
 	"sync"
 
-	ulog "docker-relay-service/internal/utils"
+	ulog "github.com/oopsunix/ferry/internal/utils"
 )
 
 // SlidingWindowMerger 滑动窗口合并器

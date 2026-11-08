@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	ulog "docker-relay-service/internal/utils"
+	ulog "github.com/oopsunix/ferry/internal/utils"
 )
 
 // TokenEntry 令牌条目

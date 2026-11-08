@@ -1,4 +1,6 @@
-# docker-relay-service
+# Ferry
+
+> 高性能 Docker 镜像多源并发中继加速服务
 
 ## 项目概述
 
@@ -26,7 +28,7 @@
 
 - 通过智能负载均衡与并发分片策略，将拉取请求负载到多个镜像源实现带宽叠加，支持断点续传、重定向处理与速率限制策略。
 - 部署与启动示例：
-  - 二进制：`./docker-relay-service --domain proxy.example.com`
+  - 二进制：`./ferry --domain proxy.example.com`
   - Docker：`docker run -p 8443:443 -e DOAMIN=proxy.example.com <image>`
 - 界面访问：`https://proxy.example.com:8443` 可查看健康状态与镜源监控。
 
@@ -113,7 +115,7 @@ docker pull proxy.example.com:8443/library/alpine:latest
 ## 项目结构
 
 ```
-docker-relay-service/
+ferry/
 ├── cmd/
 │   └── server/              # 程序启动入口（轻量化，负责基础初始化）
 │       ├── main.go          # 启动流程编排

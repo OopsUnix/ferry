@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
-	ulog "docker-relay-service/internal/utils"
+	ulog "github.com/oopsunix/ferry/internal/utils"
 )
 
 // ConfigChangeNotifier 配置变更通知接口

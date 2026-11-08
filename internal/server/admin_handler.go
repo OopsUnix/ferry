@@ -6,9 +6,9 @@ import (
 	"net/http"
 	"time"
 
-	"docker-relay-service/frontend"
-	"docker-relay-service/internal/monitoring"
-	"docker-relay-service/internal/registry/service"
+	"github.com/oopsunix/ferry/frontend"
+	"github.com/oopsunix/ferry/internal/monitoring"
+	"github.com/oopsunix/ferry/internal/registry/service"
 )
 
 // AdminHandler 管理端处理器

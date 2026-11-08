@@ -6,7 +6,7 @@ import (
 	"context"
 	"net/http"
 
-	"docker-relay-service/internal/engine/model"
+	"github.com/oopsunix/ferry/internal/engine/model"
 )
 
 // ResourceProvider 资源提供者接口

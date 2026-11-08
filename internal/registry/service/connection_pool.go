@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"docker-relay-service/internal/registry/auth"
-	"docker-relay-service/internal/registry/client"
+	"github.com/oopsunix/ferry/internal/registry/auth"
+	"github.com/oopsunix/ferry/internal/registry/client"
 )
 
 // MirrorConnectionPool 镜源连接池管理器

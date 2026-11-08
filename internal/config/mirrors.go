@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	ulog "docker-relay-service/internal/utils"
+	ulog "github.com/oopsunix/ferry/internal/utils"
 )
 
 // MirrorPool 镜源池结构体

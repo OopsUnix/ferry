@@ -14,13 +14,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"docker-relay-service/internal/config"
-	"docker-relay-service/internal/engine/core"
-	"docker-relay-service/internal/engine/scheduler"
-	"docker-relay-service/internal/registry/auth"
-	"docker-relay-service/internal/registry/client"
-	"docker-relay-service/internal/registry/model"
-	ulog "docker-relay-service/internal/utils"
+	"github.com/oopsunix/ferry/internal/config"
+	"github.com/oopsunix/ferry/internal/engine/core"
+	"github.com/oopsunix/ferry/internal/engine/scheduler"
+	"github.com/oopsunix/ferry/internal/registry/auth"
+	"github.com/oopsunix/ferry/internal/registry/client"
+	"github.com/oopsunix/ferry/internal/registry/model"
+	ulog "github.com/oopsunix/ferry/internal/utils"
 )
 
 // DockerService 多镜源下载服务（针对 Docker Hub 等）

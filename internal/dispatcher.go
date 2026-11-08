@@ -2,15 +2,15 @@ package internal
 
 import (
 	"context"
-	"docker-relay-service/internal/registry/service"
+	"github.com/oopsunix/ferry/internal/registry/service"
 	"net/http"
 	"time"
 
-	"docker-relay-service/internal/config"
-	"docker-relay-service/internal/registry/api"
-	"docker-relay-service/internal/registry/client"
-	"docker-relay-service/internal/server"
-	ulog "docker-relay-service/internal/utils"
+	"github.com/oopsunix/ferry/internal/config"
+	"github.com/oopsunix/ferry/internal/registry/api"
+	"github.com/oopsunix/ferry/internal/registry/client"
+	"github.com/oopsunix/ferry/internal/server"
+	ulog "github.com/oopsunix/ferry/internal/utils"
 )
 
 // CoreDispatcher 核心调度器，用于统筹全局服务

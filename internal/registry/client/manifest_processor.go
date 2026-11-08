@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"docker-relay-service/internal/registry/auth"
-	"docker-relay-service/internal/registry/model"
-	ulog "docker-relay-service/internal/utils"
+	"github.com/oopsunix/ferry/internal/registry/auth"
+	"github.com/oopsunix/ferry/internal/registry/model"
+	ulog "github.com/oopsunix/ferry/internal/utils"
 )
 
 // ManifestProcessor Manifest处理器

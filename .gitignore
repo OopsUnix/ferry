@@ -38,3 +38,5 @@ cert/
 *.crt
 *.key
 config.yaml
+# Go build artifacts
+*.exe

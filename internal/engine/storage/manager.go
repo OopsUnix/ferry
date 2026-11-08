@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"docker-relay-service/internal/monitoring"
-	ulog "docker-relay-service/internal/utils"
+	"github.com/oopsunix/ferry/internal/monitoring"
+	ulog "github.com/oopsunix/ferry/internal/utils"
 )
 
 // StorageManager 存储管理器

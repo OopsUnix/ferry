@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"docker-relay-service/internal/engine/model"
-	ulog "docker-relay-service/internal/utils"
+	"github.com/oopsunix/ferry/internal/engine/model"
+	ulog "github.com/oopsunix/ferry/internal/utils"
 )
 
 type betaParams struct {

@@ -5,10 +5,10 @@ import (
 	"os"
 	"path/filepath"
 
-	"docker-relay-service/internal"
-	"docker-relay-service/internal/config"
-	"docker-relay-service/internal/server"
-	ulog "docker-relay-service/internal/utils"
+	"github.com/oopsunix/ferry/internal"
+	"github.com/oopsunix/ferry/internal/config"
+	"github.com/oopsunix/ferry/internal/server"
+	ulog "github.com/oopsunix/ferry/internal/utils"
 )
 
 func main() {

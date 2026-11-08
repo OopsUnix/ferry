@@ -1,4 +1,4 @@
-module docker-relay-service
+module github.com/oopsunix/ferry
 
 go 1.23.0
 

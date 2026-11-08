@@ -10,8 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"docker-relay-service/internal/config"
-	"docker-relay-service/internal/monitoring"
+	"github.com/oopsunix/ferry/internal/config"
+	"github.com/oopsunix/ferry/internal/monitoring"
 )
 
 const (

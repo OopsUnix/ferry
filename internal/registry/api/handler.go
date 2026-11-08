@@ -10,10 +10,10 @@ import (
 	"net/http"
 	"strings"
 
-	"docker-relay-service/internal/registry/client"
-	"docker-relay-service/internal/registry/model"
-	"docker-relay-service/internal/registry/service"
-	ulog "docker-relay-service/internal/utils"
+	"github.com/oopsunix/ferry/internal/registry/client"
+	"github.com/oopsunix/ferry/internal/registry/model"
+	"github.com/oopsunix/ferry/internal/registry/service"
+	ulog "github.com/oopsunix/ferry/internal/utils"
 )
 
 // Handler 服务处理器

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	ulog "docker-relay-service/internal/utils"
+	ulog "github.com/oopsunix/ferry/internal/utils"
 )
 
 // ServeTLS 启动 HTTPS 服务，并在同一端口支持 HTTP 重定向

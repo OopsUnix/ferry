@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"docker-relay-service/internal/config"
-	"docker-relay-service/internal/registry/auth"
-	"docker-relay-service/internal/registry/model"
+	"github.com/oopsunix/ferry/internal/config"
+	"github.com/oopsunix/ferry/internal/registry/auth"
+	"github.com/oopsunix/ferry/internal/registry/model"
 )
 
 type Client struct {
