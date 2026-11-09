@@ -123,9 +123,18 @@ func (ds *DockerService) AnalyzeImageInventory(ctx context.Context, repository, 
 	ds.manifestProcessor.ProcessImageRequest(ctx, repository, tag)
 }
 
-// GetManifestContent 从镜像源拉取清单原始内容（镜像源优先，失败由调用方回退代理回源）
+// GetManifestContent 获取清单原始内容（带 TTL 缓存与并发合并；失败由调用方回退代理回源）
 func (ds *DockerService) GetManifestContent(ctx context.Context, repo, reference, accept string) ([]byte, string, string, error) {
-	return ds.manifestProcessor.GetManifestContent(ctx, repo, reference, accept)
+	start := time.Now()
+	res, err := ds.manifestProcessor.GetManifestContent(ctx, repo, reference, accept)
+	if err != nil {
+		return nil, "", "", err
+	}
+	// 将清单命中源的表现反馈给引擎信誉（对未知 URL 自动建档），辅助镜像源排序
+	if !res.Cached && res.Mirror != "" {
+		ds.ReportMirrorPerformance(res.Mirror, int64(len(res.Body)), time.Since(start), true, "")
+	}
+	return res.Body, res.ContentType, res.Digest, nil
 }
 
 // InitialProbe 初始采样探测并为引擎注入长期信誉

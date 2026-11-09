@@ -21,18 +21,23 @@ import (
 
 // ManifestProcessor Manifest处理器
 type ManifestProcessor struct {
-	client   *Client  // Registry客户端
-	cacheDir string   // 缓存目录 /cache
-	mirrors  []string // 镜源列表
-	mu       sync.RWMutex
+	client           *Client  // Registry客户端
+	cacheDir         string   // 缓存目录 /cache
+	mirrors          []string // 镜源列表
+	manifestCache    map[string]*manifestCacheEntry
+	manifestInflight map[string]*manifestInflight
+	cacheSeq         uint64 // 缓存写入计数器
+	mu               sync.RWMutex
 }
 
 // NewManifestProcessor 创建新的Manifest处理器
 func NewManifestProcessor(cacheDir string, mirrors []string, am *auth.AuthManager) *ManifestProcessor {
 	return &ManifestProcessor{
-		client:   NewWithAuth(am),
-		cacheDir: cacheDir,
-		mirrors:  mirrors,
+		client:           NewWithAuth(am),
+		cacheDir:         cacheDir,
+		mirrors:          mirrors,
+		manifestCache:    make(map[string]*manifestCacheEntry),
+		manifestInflight: make(map[string]*manifestInflight),
 	}
 }
 
@@ -79,13 +84,81 @@ func (mp *ManifestProcessor) ProcessImageRequest(
 	return mp.handleSingleManifest(ctx, body, repo, tag)
 }
 
-// GetManifestContent 从镜像源拉取清单原始内容（镜像源优先，供响应直出）
-// 返回清单字节、Content-Type 与 Digest（优先取响应头，缺失时按 body 计算 sha256）
-// 不做索引下钻：首个返回 200 的镜像源即命中
+// ManifestResult 一次清单获取的结果
+type ManifestResult struct {
+	Body        []byte // 清单原始字节
+	ContentType string // 响应 Content-Type
+	Digest      string // 清单 Digest（优先响应头，缺失时按 body 计算 sha256）
+	Mirror      string // 命中的镜像源 URL
+	Cached      bool   // 是否来自本地 TTL 缓存
+}
+
+// manifestCacheEntry 缓存条目
+type manifestCacheEntry struct {
+	res    *ManifestResult
+	expiry time.Time
+	seq    uint64 // 写入序号：过期时间相同的条目按写入顺序 FIFO 驱逐
+}
+
+// manifestInflight 进行中的并发拉取（singleflight 合并）
+type manifestInflight struct {
+	wg  sync.WaitGroup
+	res *ManifestResult
+	err error
+}
+
+const (
+	manifestTagCacheTTL    = time.Minute   // tag 引用：可能被 push 覆盖，短缓存
+	manifestDigestCacheTTL = 6 * time.Hour // digest 引用：内容不可变，长缓存
+	manifestCacheMax       = 512           // 缓存条目上限
+)
+
+// GetManifestContent 获取清单原始内容：TTL 缓存 → 并发合并 → 镜像源循环
+// digest 引用不可变可长缓存，tag 引用短缓存；失败由调用方回退代理回源
 func (mp *ManifestProcessor) GetManifestContent(
 	ctx context.Context,
 	repo, reference, accept string,
-) ([]byte, string, string, error) {
+) (*ManifestResult, error) {
+	key := repo + "|" + reference
+
+	if res := mp.lookupManifestCache(key, accept); res != nil {
+		cp := *res
+		cp.Cached = true
+		ulog.Debugf("manifest 缓存命中: %s:%s (%s, %dB)", repo, reference, res.ContentType, len(res.Body))
+		return &cp, nil
+	}
+
+	// singleflight：相同 key 的并发请求合并为一次镜像源拉取
+	mp.mu.Lock()
+	if in, ok := mp.manifestInflight[key]; ok {
+		mp.mu.Unlock()
+		in.wg.Wait()
+		return in.res, in.err
+	}
+	in := &manifestInflight{}
+	in.wg.Add(1)
+	mp.manifestInflight[key] = in
+	mp.mu.Unlock()
+
+	res, err := mp.fetchManifestContent(ctx, repo, reference, accept)
+
+	mp.mu.Lock()
+	in.res, in.err = res, err
+	delete(mp.manifestInflight, key)
+	mp.mu.Unlock()
+	in.wg.Done()
+
+	if err == nil {
+		mp.storeManifestCache(key, manifestCacheTTL(reference), res)
+	}
+	return res, err
+}
+
+// fetchManifestContent 遍历镜像源拉取清单原始内容，首个 200 即命中（不做索引下钻）
+func (mp *ManifestProcessor) fetchManifestContent(
+	ctx context.Context,
+	repo, reference, accept string,
+) (*ManifestResult, error) {
 	var errDetails []string
 
 	for _, mirror := range mp.mirrors {
@@ -107,13 +180,80 @@ func (mp *ManifestProcessor) GetManifestContent(
 			sum := sha256.Sum256(body)
 			digest = "sha256:" + hex.EncodeToString(sum[:])
 		}
-		return body, ctype, digest, nil
+		return &ManifestResult{Body: body, ContentType: ctype, Digest: digest, Mirror: mirror}, nil
 	}
 
 	if len(errDetails) > 0 {
-		return nil, "", "", fmt.Errorf("所有镜像源均无法获取清单: %s", strings.Join(errDetails, "; "))
+		return nil, fmt.Errorf("所有镜像源均无法获取清单: %s", strings.Join(errDetails, "; "))
 	}
-	return nil, "", "", fmt.Errorf("无法获取清单: 未找到可用镜像源")
+	return nil, fmt.Errorf("无法获取清单: 未找到可用镜像源")
+}
+
+// manifestCacheTTL digest 引用内容不可变可长缓存；tag 引用短缓存
+func manifestCacheTTL(reference string) time.Duration {
+	if strings.HasPrefix(reference, "sha256:") {
+		return manifestDigestCacheTTL
+	}
+	return manifestTagCacheTTL
+}
+
+// lookupManifestCache 命中条件：未过期且媒体类型被本次 Accept 接受
+func (mp *ManifestProcessor) lookupManifestCache(key, accept string) *ManifestResult {
+	mp.mu.RLock()
+	e := mp.manifestCache[key]
+	mp.mu.RUnlock()
+	if e == nil || time.Now().After(e.expiry) {
+		return nil
+	}
+	if !manifestAcceptable(accept, e.res.ContentType) {
+		return nil
+	}
+	return e.res
+}
+
+// storeManifestCache 写入缓存；超限时先清过期条目，仍超限则驱逐最早过期者
+func (mp *ManifestProcessor) storeManifestCache(key string, ttl time.Duration, res *ManifestResult) {
+	mp.mu.Lock()
+	defer mp.mu.Unlock()
+	if len(mp.manifestCache) >= manifestCacheMax {
+		now := time.Now()
+		for k, e := range mp.manifestCache {
+			if now.After(e.expiry) {
+				delete(mp.manifestCache, k)
+			}
+		}
+	}
+	if len(mp.manifestCache) >= manifestCacheMax {
+		var oldestKey string
+		var oldest *manifestCacheEntry
+		for k, e := range mp.manifestCache {
+			if oldest == nil || e.expiry.Before(oldest.expiry) ||
+				(e.expiry.Equal(oldest.expiry) && e.seq < oldest.seq) {
+				oldestKey, oldest = k, e
+			}
+		}
+		delete(mp.manifestCache, oldestKey)
+	}
+	mp.cacheSeq++
+	mp.manifestCache[key] = &manifestCacheEntry{res: res, expiry: time.Now().Add(ttl), seq: mp.cacheSeq}
+}
+
+// manifestAcceptable 简单匹配 Accept 列表（忽略 q 值等参数）；空 Accept 视为全接受
+func manifestAcceptable(accept, contentType string) bool {
+	if strings.TrimSpace(accept) == "" || contentType == "" {
+		return true
+	}
+	mt := strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0])
+	for _, part := range strings.Split(accept, ",") {
+		p := strings.TrimSpace(strings.SplitN(part, ";", 2)[0])
+		if p == "*/*" {
+			return true
+		}
+		if p != "" && strings.EqualFold(p, mt) {
+			return true
+		}
+	}
+	return false
 }
 
 // handleManifestIndex 处理多架构索引展示
