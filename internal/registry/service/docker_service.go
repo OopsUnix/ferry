@@ -82,6 +82,12 @@ func (ds *DockerService) DownloadBlobStreaming(ctx context.Context, req model.Do
 	return ds.engine.DownloadAndStream(ctx, dp, req.Digest, writer)
 }
 
+// DownloadBlobRange 按字节区间（含端点）提交下载请求并流式输出（Range 请求加速）
+func (ds *DockerService) DownloadBlobRange(ctx context.Context, req model.DownloadRequest, writer io.Writer, start, end int64) error {
+	dp := ds.GetResourceProvider(req.Repository)
+	return ds.engine.DownloadRangeAndStream(ctx, dp, req.Digest, writer, start, end)
+}
+
 // GetResourceProvider 获取资源提供者
 func (ds *DockerService) GetResourceProvider(repository string) *DockerResourceProvider {
 	return NewDockerResourceProvider(ds.manifestProcessor.GetClient(), ds.connectionPool, ds.config.MirrorURLs, repository, ds.config.Registry)

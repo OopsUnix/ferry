@@ -56,6 +56,11 @@ func (sm *StorageManager) Preallocate(path string, size int64) error {
 		return err
 	}
 
+	// 已存在且大小一致: 保留已有分片数据 (断点续传与区间下载共用缓存文件, 严禁截断)
+	if info, err := os.Stat(path); err == nil && info.Size() == size {
+		return nil
+	}
+
 	f, err := os.Create(path)
 	if err != nil {
 		return err

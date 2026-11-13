@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/oopsunix/ferry/internal/registry/client"
@@ -108,7 +109,7 @@ func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
 	}
 
 	regName, repo, _ := h.parseRegistryAndRepo(r.URL.Path)
-	
+
 	// 根据解析出的 Registry 选取对应的服务实例
 	ds := h.dockerSvc
 	if h.dockerServices != nil {
@@ -147,24 +148,46 @@ func (h *Handler) handleV2(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 加速下载逻辑
-	if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/") {
-		idx := strings.Index(r.URL.Path, "/blobs/")
-		if idx > 0 {
+	if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/") && h.accel && ds != nil {
+		if idx := strings.Index(r.URL.Path, "/blobs/"); idx > 0 {
 			digest := strings.TrimPrefix(r.URL.Path[idx+len("/blobs/"):], "/")
-			if h.accel && r.Header.Get("Range") == "" && ds != nil {
+			start, end, isRange, wellFormed := parseByteRange(r.Header.Get("Range"))
+			if !isRange || wellFormed { // 多段/畸形 Range 交由代理回源
 				dp := ds.GetResourceProvider(repo)
 				meta, err := dp.GetMetadata(r.Context(), digest)
 				if err == nil {
-					// 设置响应头
-					w.Header().Set("Content-Length", fmt.Sprintf("%d", meta.Size))
+					if !isRange {
+						// 设置响应头
+						w.Header().Set("Content-Length", fmt.Sprintf("%d", meta.Size))
+						w.Header().Set("Content-Type", "application/octet-stream")
+						w.Header().Set("Docker-Content-Digest", digest)
+						w.Header().Set("Accept-Ranges", "bytes")
+						w.WriteHeader(http.StatusOK)
+
+						req := model.DownloadRequest{Repository: repo, Digest: digest}
+						if err := ds.DownloadBlobStreaming(r.Context(), req, w); err != nil {
+							ulog.Errorf("[%s] 加速流式下载失败 (%s): %v", regName, digest[:12], err)
+						}
+						return
+					}
+
+					// Range 请求: 折算为绝对字节区间后走区间加速
+					start, end, ok := resolveByteRange(start, end, meta.Size)
+					if !ok {
+						w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", meta.Size))
+						http.Error(w, "requested range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+						return
+					}
+					w.Header().Set("Content-Length", fmt.Sprintf("%d", end-start+1))
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, meta.Size))
 					w.Header().Set("Content-Type", "application/octet-stream")
 					w.Header().Set("Docker-Content-Digest", digest)
 					w.Header().Set("Accept-Ranges", "bytes")
-					w.WriteHeader(http.StatusOK)
+					w.WriteHeader(http.StatusPartialContent)
 
 					req := model.DownloadRequest{Repository: repo, Digest: digest}
-					if err := ds.DownloadBlobStreaming(r.Context(), req, w); err != nil {
-						ulog.Errorf("[%s] 加速流式下载失败 (%s): %v", regName, digest[:12], err)
+					if err := ds.DownloadBlobRange(r.Context(), req, w, start, end); err != nil {
+						ulog.Errorf("[%s] 区间加速下载失败 (%s): %v", regName, digest[:12], err)
 					}
 					return
 				}
@@ -281,4 +304,72 @@ func (h *Handler) handleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusUnauthorized)
+}
+
+// parseByteRange 解析单段 Range 头（bytes=a-b / bytes=a- / bytes=-n）
+// isRange=false 表示非 Range 请求；wellFormed=false 表示多段或语法畸形（交由代理回源）
+// 后缀语义（bytes=-n）以 start<0 返回，由 resolveByteRange 结合文件大小折算
+func parseByteRange(h string) (start, end int64, isRange, wellFormed bool) {
+	if h == "" {
+		return 0, 0, false, false
+	}
+	if !strings.HasPrefix(h, "bytes=") {
+		return 0, 0, true, false
+	}
+	spec := strings.TrimPrefix(h, "bytes=")
+	if strings.Contains(spec, ",") {
+		return 0, 0, true, false // 多段 Range 不支持
+	}
+	dash := strings.Index(spec, "-")
+	if dash < 0 {
+		return 0, 0, true, false
+	}
+	s := strings.TrimSpace(spec[:dash])
+	e := strings.TrimSpace(spec[dash+1:])
+	if s == "" && e == "" {
+		return 0, 0, true, false
+	}
+	if s == "" { // 后缀: 最后 n 字节 (n<=0 视为畸形, 交由代理回源)
+		n, err := strconv.ParseInt(e, 10, 64)
+		if err != nil || n <= 0 {
+			return 0, 0, true, false
+		}
+		return -n, -1, true, true
+	}
+	start64, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || start64 < 0 {
+		return 0, 0, true, false
+	}
+	if e == "" {
+		return start64, -1, true, true
+	}
+	end64, err := strconv.ParseInt(e, 10, 64)
+	if err != nil || end64 < start64 {
+		return 0, 0, true, false
+	}
+	return start64, end64, true, true
+}
+
+// resolveByteRange 将 Range 语义折算为绝对字节区间（含端点），ok=false 表示不可满足（416）
+func resolveByteRange(start, end, size int64) (int64, int64, bool) {
+	if start < 0 { // 后缀: 最后 -start 字节
+		n := -start
+		if n <= 0 || size <= 0 {
+			return 0, 0, false
+		}
+		if n > size {
+			n = size
+		}
+		return size - n, size - 1, true
+	}
+	if start >= size {
+		return 0, 0, false
+	}
+	if end < 0 || end >= size {
+		end = size - 1
+	}
+	if start > end {
+		return 0, 0, false
+	}
+	return start, end, true
 }

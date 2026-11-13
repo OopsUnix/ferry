@@ -20,6 +20,10 @@ type DownloadEngine interface {
 	// DownloadAndStream 提交下载任务并以流式方式输出（适配 Docker Proxy 场景）
 	DownloadAndStream(ctx context.Context, rp provider.ResourceProvider, resourceID string, writer io.Writer) error
 
+	// DownloadRangeAndStream 按字节区间（含端点）下载并以流式方式输出
+	// 仅调度与传输 [start, end] 覆盖的分片；部分区间不做整包 sha256 校验，也不入 CAS 完成态
+	DownloadRangeAndStream(ctx context.Context, rp provider.ResourceProvider, resourceID string, writer io.Writer, start, end int64) error
+
 	// Report 反馈节点实战表现（支持探测结果反馈）
 	Report(rp provider.ResourceProvider, url string, bytes int64, duration time.Duration, success bool)
 

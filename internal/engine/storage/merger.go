@@ -28,11 +28,17 @@ type SlidingWindowMerger struct {
 }
 
 func NewSlidingWindowMerger(f *os.File, b *Bitmap, totalSize int64, sliceSize int64, h hash.Hash) *SlidingWindowMerger {
+	return NewSlidingWindowMergerAt(f, b, totalSize, sliceSize, 0, h)
+}
+
+// NewSlidingWindowMergerAt 创建从指定字节偏移开始流式合并的合并器（Range 下载用）
+func NewSlidingWindowMergerAt(f *os.File, b *Bitmap, totalSize int64, sliceSize int64, start int64, h hash.Hash) *SlidingWindowMerger {
 	m := &SlidingWindowMerger{
 		file:      f,
 		bitmap:    b,
 		totalSize: totalSize,
 		sliceSize: sliceSize,
+		cursor:    start,
 		hasher:    h,
 		checkHash: h != nil,
 	}

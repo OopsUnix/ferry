@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"os"
@@ -175,8 +176,23 @@ func (e *DefaultEngine) releaseInflight(resourceID string) {
 }
 
 func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.ResourceProvider, resourceID string, writer io.Writer) error {
+	return e.downloadAndStreamByKey(ctx, rp, resourceID, resourceID, writer, 0, -1)
+}
+
+// DownloadRangeAndStream 按字节区间（含端点）下载并流式输出
+// 仅调度与传输 [start, end] 覆盖的分片；singleflight 以区间区分，不与全量下载互斥
+func (e *DefaultEngine) DownloadRangeAndStream(ctx context.Context, rp provider.ResourceProvider, resourceID string, writer io.Writer, start, end int64) error {
+	if start < 0 || end < start {
+		return fmt.Errorf("invalid byte range: %d-%d", start, end)
+	}
+	key := fmt.Sprintf("%s#%d-%d", resourceID, start, end)
+	return e.downloadAndStreamByKey(ctx, rp, key, resourceID, writer, start, end)
+}
+
+// downloadAndStreamByKey 下载公共主体: inflight 合并 → 弹性输出 → 独立上下文执行
+func (e *DefaultEngine) downloadAndStreamByKey(ctx context.Context, rp provider.ResourceProvider, inflightKey, resourceID string, writer io.Writer, start, end int64) error {
 	// 同一资源并发请求合并为一次上游下载 (避免双写 cachePath 与位图竞争)
-	if !e.waitInflight(ctx, resourceID) {
+	if !e.waitInflight(ctx, inflightKey) {
 		return ctx.Err()
 	}
 
@@ -191,8 +207,8 @@ func (e *DefaultEngine) DownloadAndStream(ctx context.Context, rp provider.Resou
 
 	go func() {
 		defer cancel()
-		defer e.releaseInflight(resourceID)
-		doneCh <- e.runDownload(gCtx, rp, resourceID, cw)
+		defer e.releaseInflight(inflightKey)
+		doneCh <- e.runDownload(gCtx, rp, resourceID, cw, start, end)
 	}()
 
 	select {
@@ -227,7 +243,7 @@ func (rw *resilientWriter) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (e *DefaultEngine) runDownload(ctx context.Context, rp provider.ResourceProvider, resourceID string, writer io.Writer) error {
+func (e *DefaultEngine) runDownload(ctx context.Context, rp provider.ResourceProvider, resourceID string, writer io.Writer, start, end int64) error {
 
 	defer monitoring.IncActiveDownloads()()
 	startTime := time.Now()
@@ -238,6 +254,15 @@ func (e *DefaultEngine) runDownload(ctx context.Context, rp provider.ResourcePro
 		return fmt.Errorf("failed to get metadata: %w", err)
 	}
 
+	// 区间语义解析: end=-1 表示到文件尾; isFull 表示覆盖整个 blob (走完整校验/入库语义)
+	if end < 0 || end >= meta.Size {
+		end = meta.Size - 1
+	}
+	if start > end {
+		return fmt.Errorf("invalid byte range [%d, %d] for size %d", start, end, meta.Size)
+	}
+	isFull := start == 0 && end == meta.Size-1
+
 	// 2. 检查缓存 (CAS)
 	if e.storageMgr.CheckExistence(resourceID, meta.Size) {
 		ulog.Infof("命中全局 CAS 缓存: %s", resourceID[:12])
@@ -245,7 +270,12 @@ func (e *DefaultEngine) runDownload(ctx context.Context, rp provider.ResourcePro
 		f, err := os.Open(e.storageMgr.GetCachePath(resourceID))
 		if err == nil {
 			defer f.Close()
-			_, err = io.Copy(writer, f)
+			if isFull {
+				_, err = io.Copy(writer, f)
+			} else {
+				// Range 请求: 从缓存文件精准输出请求区间
+				_, err = io.Copy(writer, io.NewSectionReader(f, start, end-start+1))
+			}
 			return err
 		}
 	}
@@ -275,14 +305,32 @@ func (e *DefaultEngine) runDownload(ctx context.Context, rp provider.ResourcePro
 	}
 	numChunks := int((meta.Size + sliceSize - 1) / sliceSize)
 
-	ulog.Infof("开始下载 Blob 分片 (%s): 大小 %s, 自适应分片 %s, 共 %d 片",
-		resourceID[:12], ulog.FormatBytes(meta.Size), ulog.FormatBytes(sliceSize), numChunks)
+	if isFull {
+		ulog.Infof("开始下载 Blob 分片 (%s): 大小 %s, 自适应分片 %s, 共 %d 片",
+			resourceID[:12], ulog.FormatBytes(meta.Size), ulog.FormatBytes(sliceSize), numChunks)
+	} else {
+		ulog.Infof("开始下载 Blob 区间分片 (%s): 区间 [%d, %d], 全量大小 %s, 自适应分片 %s",
+			resourceID[:12], start, end, ulog.FormatBytes(meta.Size), ulog.FormatBytes(sliceSize))
+	}
 	ulog.Tracef("🧩 Blob Partitioning Strategy (%s): Total %s, SliceSize: %d KB, Total Slices: %d",
 		resourceID[:12], ulog.FormatBytes(meta.Size), sliceSize/1024, numChunks)
 
-	bitmap, err := storage.NewBitmap(metaPath, numChunks)
-	if err != nil {
-		return err
+	// 位图策略: 全量下载使用可持久化位图 (.meta); 区间下载使用内存位图 —
+	// 区间分片不完整, 不可写入全量位图, 否则会污染后续全量续传;
+	// .meta 仅作为"文件未完成"的存在性标记, 防止稀疏文件被 CheckExistence 误判为已完成
+	var bitmap *storage.Bitmap
+	if isFull {
+		bitmap, err = storage.NewBitmap(metaPath, numChunks)
+		if err != nil {
+			return err
+		}
+	} else {
+		bitmap = storage.NewInMemoryBitmap(numChunks)
+		if _, statErr := os.Stat(metaPath); os.IsNotExist(statErr) {
+			if _, err := storage.NewBitmap(metaPath, numChunks); err != nil {
+				return err
+			}
+		}
 	}
 
 	// 4. 初始化调度与负载均衡
@@ -293,15 +341,33 @@ func (e *DefaultEngine) runDownload(ctx context.Context, rp provider.ResourcePro
 
 	balancer := scheduler.NewWeightBalancer(rp.GetModule(), nodes, e.reputation)
 	sch := scheduler.NewAdaptiveScheduler(meta.Size, policy.Scheduling)
-	// 断点续传初始化
-	firstUnfinished := 0
-	for i := 0; i < numChunks; i++ {
-		if !bitmap.IsCompleted(i) {
-			firstUnfinished = i
-			break
+	if isFull {
+		// 断点续传初始化: 跳过位图中已完成的前缀分片
+		firstUnfinished := 0
+		for i := 0; i < numChunks; i++ {
+			if !bitmap.IsCompleted(i) {
+				firstUnfinished = i
+				break
+			}
+		}
+		sch.SkipAlreadyCompleted(int64(firstUnfinished) * sliceSize)
+	} else {
+		// 区间模式: 调度上界收敛为 end+1, 并跳过区间内已完成的前缀分片 (区间断点续传)
+		sch = scheduler.NewAdaptiveScheduler(end+1, policy.Scheduling)
+		idx := start / sliceSize
+		for ; idx*sliceSize <= end; idx++ {
+			if !bitmap.IsCompleted(int(idx)) {
+				break
+			}
+		}
+		skip := int64(idx) * sliceSize
+		if skip > end+1 {
+			skip = end + 1
+		}
+		if skip > start {
+			sch.SkipAlreadyCompleted(skip)
 		}
 	}
-	sch.SkipAlreadyCompleted(int64(firstUnfinished) * sliceSize)
 
 	// 5. 创建流式合并器
 	f, err := os.OpenFile(cachePath, os.O_RDWR, 0644)
@@ -310,7 +376,12 @@ func (e *DefaultEngine) runDownload(ctx context.Context, rp provider.ResourcePro
 	}
 	defer f.Close()
 
-	merger := storage.NewSlidingWindowMerger(f, bitmap, meta.Size, sliceSize, sha256.New())
+	// 区间下载禁用哈希器: sha256 覆盖整个 blob, 切片无法校验 (与代理回源同信任级)
+	var hasher hash.Hash
+	if isFull {
+		hasher = sha256.New()
+	}
+	merger := storage.NewSlidingWindowMergerAt(f, bitmap, end+1, sliceSize, start, hasher)
 	defer merger.Close()
 
 	// 6. 启动 Worker 池
@@ -373,6 +444,15 @@ func (e *DefaultEngine) runDownload(ctx context.Context, rp provider.ResourcePro
 	if streamErr != nil {
 		monitoring.ObserveDownload(false, time.Since(startTime), 0)
 		return fmt.Errorf("streaming error: %w", streamErr)
+	}
+
+	if !isFull {
+		// 部分区间: 不做整包校验, 保留 .meta 位图 (区间分片进度留给后续全量续传), 不入 CAS 完成态
+		monitoring.ObserveDownload(true, time.Since(startTime), end-start+1)
+		monitoring.AddDownloadBytes(e.totalBytes.Load() - startUpstreamBytes)
+		ulog.Infof("区间下载完成 (%s): [%d, %d], 位图进度 %d/%d 分片",
+			resourceID[:12], start, end, bitmap.TotalCompleted(), numChunks)
+		return nil
 	}
 
 	actualHash := merger.GetHash()

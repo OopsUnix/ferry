@@ -49,6 +49,16 @@ func NewBitmap(path string, numChunks int) (*Bitmap, error) {
 	}, nil
 }
 
+// NewInMemoryBitmap 创建不落盘的内存位图（Range 区间下载进度用，进程生命周期内有效）
+func NewInMemoryBitmap(numChunks int) *Bitmap {
+	byteSize := (numChunks + 7) / 8
+	return &Bitmap{
+		data:     make([]byte, byteSize),
+		size:     numChunks,
+		byteSize: byteSize,
+	}
+}
+
 // MarkCompleted 标记分片为已完成
 func (b *Bitmap) MarkCompleted(index int) error {
 	b.mu.Lock()
@@ -100,8 +110,11 @@ func (b *Bitmap) isCompletedNoLock(index int) bool {
 	return (b.data[byteIdx] & (1 << bitIdx)) != 0
 }
 
-// sync 将内存位图同步到磁盘
+// sync 将内存位图同步到磁盘 (内存位图无 path, 跳过落盘)
 func (b *Bitmap) sync() error {
+	if b.path == "" {
+		return nil
+	}
 	// 注意：对于极高性能需求，此处可改为定时异步刷盘或使用 mmap
 	// 目前采用同步写入以确保绝对的崩溃恢复可靠性
 	return os.WriteFile(b.path, b.data, 0644)
