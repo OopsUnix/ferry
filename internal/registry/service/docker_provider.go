@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/oopsunix/ferry/internal/engine/model"
 	"github.com/oopsunix/ferry/internal/engine/scheduler"
@@ -19,8 +21,8 @@ type DockerResourceProvider struct {
 	client         *client.Client
 	connectionPool *MirrorConnectionPool
 	mirrors        []string
-	repository     string // 每个资源通常关联一个 repository
-	registry       string // 所属 Registry 域名 (如 docker.io, ghcr.io)
+	repository     string                     // 每个资源通常关联一个 repository
+	registry       string                     // 所属 Registry 域名 (如 docker.io, ghcr.io)
 	rep            *scheduler.ReputationStore // 节点健康画像 (可为 nil)
 }
 
@@ -76,12 +78,49 @@ func (p *DockerResourceProvider) GetMetadata(ctx context.Context, digest string)
 		return nil, fmt.Errorf("failed to get blob size from any mirror: %w", err)
 	}
 
+	// 元数据获取成功后，异步为新 scope 并行预热各镜像源 Token:
+	// Docker Bearer Token 按 (源, scope) 绑定，新仓库首次拉取时逐源取 Token
+	// 会形成串行等待链 (每源一次网络往返，坏源还要吃满超时)。这里并行预热，
+	// 让首个分片调度时令牌已就绪。
+	go p.warmTokens(ctx)
+
 	return &model.ResourceMetadata{
 		ID:           digest,
 		Size:         size,
 		Checksum:     digest, // Docker Digest 本身就是校验和 (sha256:...)
 		SupportRange: true,   // 默认镜像仓库支持 Range
 	}, nil
+}
+
+// warmTokens 并行为各镜像源预热当前仓库 scope 的拉取令牌 (有界并发，忽略失败:
+// 失败源由认证冷却机制快速出局，不阻塞主流程)
+func (p *DockerResourceProvider) warmTokens(ctx context.Context) {
+	if len(p.mirrors) == 0 {
+		return
+	}
+
+	warmCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	scope := "repository:" + strings.TrimLeft(p.repository, "/") + ":pull"
+	sem := make(chan struct{}, 8) // 有界并发，防止令牌请求风暴
+	var wg sync.WaitGroup
+
+	for _, m := range p.mirrors {
+		if p.rep != nil && p.rep.IsCoolingDown(m) {
+			continue // 冷却中的源跳过预热
+		}
+		wg.Add(1)
+		go func(mirror string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if _, err := p.client.EnsureToken(warmCtx, mirror, p.repository, scope); err != nil {
+				ulog.Debugf("Token 预热未成功 (%s): %v", mirror, err)
+			}
+		}(m)
+	}
+	wg.Wait()
 }
 
 // getBlobSize 通过特定镜源的客户端执行 HEAD 请求获取 Blob 大小
