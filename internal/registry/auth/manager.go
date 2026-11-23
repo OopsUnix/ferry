@@ -29,10 +29,14 @@ type AuthManager struct {
 	client *http.Client
 
 	failMu    sync.Mutex
-	failures  map[string]time.Time // token 端点失败冷却表: 最近一次失败时间
+	failures  map[string]time.Time // token 端点失败冷却表: 冷却截止时间
+	failCount map[string]int       // token 端点连续失败次数 (用于指数升级冷却时长)
 }
 
-const tokenFailCooldown = 60 * time.Second // 端点失败后的冷却期, 期间快速失败不再发起网络请求
+const (
+	tokenFailCooldown    = 60 * time.Second // 首次失败冷却期
+	maxTokenFailCooldown = 30 * time.Minute // 连续失败冷却上限 (确定性故障快速出局)
+)
 
 // NewAuthManager 创建认证管理器
 func NewAuthManager(client *http.Client) *AuthManager {
@@ -40,9 +44,10 @@ func NewAuthManager(client *http.Client) *AuthManager {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
 	return &AuthManager{
-		tokens:   make(map[string]*TokenEntry),
-		client:   client,
-		failures: make(map[string]time.Time),
+		tokens:    make(map[string]*TokenEntry),
+		client:    client,
+		failures:  make(map[string]time.Time),
+		failCount: make(map[string]int),
 	}
 }
 
@@ -52,8 +57,8 @@ func NewAuthManager(client *http.Client) *AuthManager {
 func (am *AuthManager) isCoolingDown(key string) bool {
 	am.failMu.Lock()
 	defer am.failMu.Unlock()
-	if t, ok := am.failures[key]; ok {
-		if time.Since(t) < tokenFailCooldown {
+	if expiry, ok := am.failures[key]; ok {
+		if time.Now().Before(expiry) {
 			return true
 		}
 		delete(am.failures, key) // 冷却期已过, 清除旧记录
@@ -61,17 +66,29 @@ func (am *AuthManager) isCoolingDown(key string) bool {
 	return false
 }
 
-// markFailure 标记端点失败进入冷却期
+// markFailure 标记端点失败并进入指数升级的冷却期:
+// 60s → 120s → 240s ... 封顶 30min。对 TLS 超时/403/525 等确定性故障,
+// 避免每个冷却周期结束后都重新支付一整轮网络超时。
 func (am *AuthManager) markFailure(key string) {
 	am.failMu.Lock()
-	am.failures[key] = time.Now()
-	am.failMu.Unlock()
+	defer am.failMu.Unlock()
+
+	am.failCount[key]++
+	cd := tokenFailCooldown
+	for i := 1; i < am.failCount[key] && cd < maxTokenFailCooldown; i++ {
+		cd *= 2
+	}
+	if cd > maxTokenFailCooldown {
+		cd = maxTokenFailCooldown
+	}
+	am.failures[key] = time.Now().Add(cd)
 }
 
 // clearFailure 端点请求成功后清除冷却记录
 func (am *AuthManager) clearFailure(key string) {
 	am.failMu.Lock()
 	delete(am.failures, key)
+	delete(am.failCount, key)
 	am.failMu.Unlock()
 }
 

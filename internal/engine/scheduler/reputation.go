@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -174,6 +175,66 @@ func (s *ReputationStore) ReportWithReason(module string, url string, bytes int6
 	monitoring.SetCircuitBreakerStatus(url, s.breakerStatusOf(n))
 
 	s.dirty = true
+}
+
+// MarkSuccess 记录一次轻量探测/HEAD 成功: 仅刷新最近成功时间用于选路排序,
+// 不影响退避状态与速度统计 (避免 0 字节样本污染 AvgSpeed)
+func (s *ReputationStore) MarkSuccess(url string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	n, ok := s.nodes[url]
+	if !ok {
+		n = &NodeReputation{
+			URL:             url,
+			FirstSeen:       time.Now(),
+			LastSuccess:     time.Now().Add(-1 * time.Hour),
+			SupportsRange:   true,
+			MaxFullFileSize: s.policy.DefaultMaxFullSize,
+		}
+		s.nodes[url] = n
+	}
+	n.LastSuccess = time.Now()
+	s.dirty = true
+}
+
+// OrderMirrors 按健康度排序镜像列表: 未冷却者优先并按最近成功时间倒序,
+// 冷却中的节点置后兜底。用于元数据探测等不走调度器的选路场景。
+func (s *ReputationStore) OrderMirrors(urls []string) []string {
+	if len(urls) <= 1 {
+		return urls
+	}
+
+	type item struct {
+		url         string
+		cooling     bool
+		lastSuccess time.Time
+	}
+
+	s.mu.RLock()
+	now := time.Now()
+	items := make([]item, 0, len(urls))
+	for _, u := range urls {
+		if n, ok := s.nodes[u]; ok {
+			items = append(items, item{u, !n.BackoffUntil.IsZero() && n.BackoffUntil.After(now), n.LastSuccess})
+		} else {
+			items = append(items, item{u, false, time.Time{}})
+		}
+	}
+	s.mu.RUnlock()
+
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].cooling != items[j].cooling {
+			return !items[i].cooling
+		}
+		return items[i].lastSuccess.After(items[j].lastSuccess)
+	})
+
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.url
+	}
+	return out
 }
 
 // breakerStatusOf 根据节点画像推导熔断器状态值

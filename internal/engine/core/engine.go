@@ -72,7 +72,7 @@ func NewDownloadEngine(cacheDir string, cacheSizeMB int, cfg config.EngineConfig
 			MaxIdleConns:          policy.Transport.MaxIdleConns,
 			MaxIdleConnsPerHost:   policy.Transport.MaxIdleConnsPerHost,
 			IdleConnTimeout:       policy.Transport.IdleConnTimeout,
-			ResponseHeaderTimeout: 10 * time.Second, // 响应头超时: 慢/挂起源快速失败换节点, 避免活跃连接长期虚挂
+			ResponseHeaderTimeout: 5 * time.Second, // 响应头超时: 慢/挂起源快速失败换节点, 避免活跃连接长期虚挂
 			DisableCompression:    true,
 			ForceAttemptHTTP2:     true,
 		},

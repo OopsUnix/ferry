@@ -90,7 +90,12 @@ func (ds *DockerService) DownloadBlobRange(ctx context.Context, req model.Downlo
 
 // GetResourceProvider 获取资源提供者
 func (ds *DockerService) GetResourceProvider(repository string) *DockerResourceProvider {
-	return NewDockerResourceProvider(ds.manifestProcessor.GetClient(), ds.connectionPool, ds.config.MirrorURLs, repository, ds.config.Registry)
+	// 将引擎信誉库注入 Provider: 元数据探测与 Range 调度共享同一份节点健康画像
+	var rep *scheduler.ReputationStore
+	if es, ok := ds.engine.(interface{ GetReputationStore() *scheduler.ReputationStore }); ok {
+		rep = es.GetReputationStore()
+	}
+	return NewDockerResourceProvider(ds.manifestProcessor.GetClient(), ds.connectionPool, ds.config.MirrorURLs, repository, ds.config.Registry, rep)
 }
 
 func (ds *DockerService) getDownloadMode() string {

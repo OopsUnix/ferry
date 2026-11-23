@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/oopsunix/ferry/internal/engine/model"
+	"github.com/oopsunix/ferry/internal/engine/scheduler"
 	"github.com/oopsunix/ferry/internal/registry/client"
 	ulog "github.com/oopsunix/ferry/internal/utils"
 )
@@ -20,15 +21,17 @@ type DockerResourceProvider struct {
 	mirrors        []string
 	repository     string // 每个资源通常关联一个 repository
 	registry       string // 所属 Registry 域名 (如 docker.io, ghcr.io)
+	rep            *scheduler.ReputationStore // 节点健康画像 (可为 nil)
 }
 
-func NewDockerResourceProvider(c *client.Client, cp *MirrorConnectionPool, mirrors []string, repo string, registry string) *DockerResourceProvider {
+func NewDockerResourceProvider(c *client.Client, cp *MirrorConnectionPool, mirrors []string, repo string, registry string, rep *scheduler.ReputationStore) *DockerResourceProvider {
 	return &DockerResourceProvider{
 		client:         c,
 		connectionPool: cp,
 		mirrors:        mirrors,
 		repository:     repo,
 		registry:       registry,
+		rep:            rep,
 	}
 }
 
@@ -41,16 +44,31 @@ func (p *DockerResourceProvider) GetModule() string {
 }
 
 // GetMetadata 获取 Blob 元数据
+// 选路策略: 借助信誉库对镜像排序 (未冷却/最近成功优先), 避免在已知坏源上
+// 逐个支付超时代价 (这是大 Blob 启动延迟的主要来源);
+// 探测结果同步回写信誉库, 使后续 Range 调度与元数据探测共同受益。
 func (p *DockerResourceProvider) GetMetadata(ctx context.Context, digest string) (*model.ResourceMetadata, error) {
 	// 尝试从镜源获取 Blob 大小
 	var size int64
 	var err error
 
+	candidates := p.mirrors
+	if p.rep != nil {
+		candidates = p.rep.OrderMirrors(p.mirrors)
+	}
+
 	// 遍历镜源尝试获取 HEAD 信息以获取大小
-	for _, m := range p.mirrors {
+	for _, m := range candidates {
 		size, err = p.getBlobSize(ctx, m, p.repository, digest)
 		if err == nil && size > 0 {
+			if p.rep != nil {
+				p.rep.MarkSuccess(m)
+			}
 			break
+		}
+		// 404/405 属于资源暂缺 (如懒加载镜像源) 或方法不支持, 不代表源站不可用, 不计入健康惩罚
+		if err != nil && isHardProbeFailure(err) && p.rep != nil {
+			p.rep.ReportWithReason(p.GetModule(), m, 0, 0, false, classifyProbeFailure(err))
 		}
 	}
 
@@ -89,6 +107,33 @@ func (p *DockerResourceProvider) getBlobSize(ctx context.Context, mirrorURL, rep
 		return 0, fmt.Errorf("failed to parse Content-Length: %w", err)
 	}
 	return size, nil
+}
+
+// isHardProbeFailure 判断元数据探测失败是否为源站健康问题 (非 404 类资源缺失)
+func isHardProbeFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return !strings.Contains(msg, "status code: 404") && !strings.Contains(msg, "status code: 405")
+}
+
+// classifyProbeFailure 将探测失败归因为调度器可识别的原因
+func classifyProbeFailure(err error) string {
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "x509"), strings.Contains(msg, "certificate"),
+		strings.Contains(msg, "no such host"), strings.Contains(msg, "connection refused"):
+		return scheduler.ReasonUnavailable
+	case strings.Contains(msg, "status code: 401"), strings.Contains(msg, "status code: 403"):
+		return scheduler.ReasonAuthDenied
+	case strings.Contains(msg, "429"):
+		return scheduler.ReasonRateLimit
+	case strings.Contains(msg, "timeout"), strings.Contains(msg, "deadline"):
+		return scheduler.ReasonTimeout
+	default:
+		return scheduler.ReasonNone
+	}
 }
 
 // GetNodes 获取可用镜源列表
