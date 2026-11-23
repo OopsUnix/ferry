@@ -1,0 +1,27 @@
+services:
+  ferry:
+    build: .
+    image: ferry:local
+    container_name: ferry
+    restart: unless-stopped
+    # 配置文件 server.port 为 6443；若改为 443，请同步调整为 "8443:443"（README 示例）
+    ports:
+      - "6443:6443"
+    environment:
+      # 可选：用环境变量覆盖服务域名（与 -domain 等效）
+      # - DOMAIN=your-domain.example
+      TZ: Asia/Shanghai
+    volumes:
+      - ./config.yaml:/data/config.yaml:ro
+      - ./cert:/data/cert:ro
+      - ./mirrors.json:/data/mirrors.json:ro
+      # 下载缓存持久化
+      - ferry-cache:/data/cache
+    command:
+      - "-config"
+      - "/data/config.yaml"
+      - "-mirrors"
+      - "/data/mirrors.json"
+
+volumes:
+  ferry-cache:

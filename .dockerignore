@@ -1,4 +1,26 @@
+# VCS / IDE
 .git
 .idea
-.cache
 .vscode
+.cache
+
+# 本地部署敏感配置与证书（严禁进入镜像与构建上下文）
+config.yaml
+cert/
+*.crt
+*.key
+
+# 本地运行产物
+cache/
+logs/
+*.log
+*.exe
+ferry
+
+# 会话工件
+.archify/
+
+# 文档与测试数据（不影响构建）
+docs/
+test/
+reference/
