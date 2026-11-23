@@ -24,12 +24,15 @@ type Config struct {
 
 // ServerConfig 服务器配置
 type ServerConfig struct {
-	Host     string `mapstructure:"host" yaml:"host" json:"host"`
-	Port     int    `mapstructure:"port" yaml:"port" json:"port"`
-	Domain   string `mapstructure:"domain" yaml:"domain" json:"domain"`
-	CertDir  string `mapstructure:"cert_dir" yaml:"cert_dir" json:"cert_dir"`
-	CertFile string `mapstructure:"cert_file" yaml:"cert_file" json:"cert_file"`
-	KeyFile  string `mapstructure:"key_file" yaml:"key_file" json:"key_file"`
+	Host string `mapstructure:"host" yaml:"host" json:"host"`
+	Port int    `mapstructure:"port" yaml:"port" json:"port"`
+	// UIHTTPPort 可选的明文 HTTP Web 访问端口: 局域网内免证书直接用 http://IP:端口 打开 Web 页面;
+	// 0 表示禁用 (默认)。仅 HTTPS 模式下生效, Registry API 仍以主端口 TLS 为准。
+	UIHTTPPort int    `mapstructure:"ui_http_port" yaml:"ui_http_port" json:"ui_http_port"`
+	Domain     string `mapstructure:"domain" yaml:"domain" json:"domain"`
+	CertDir    string `mapstructure:"cert_dir" yaml:"cert_dir" json:"cert_dir"`
+	CertFile   string `mapstructure:"cert_file" yaml:"cert_file" json:"cert_file"`
+	KeyFile    string `mapstructure:"key_file" yaml:"key_file" json:"key_file"`
 }
 
 // LogConfig 日志配置
@@ -224,6 +227,11 @@ func bindEnvVars(v *viper.Viper) {
 func (c *Config) Validate() error {
 	if c.Server.Port < 1024 || c.Server.Port > 65535 {
 		return fmt.Errorf("无效的服务器端口: %d (允许范围 1024-65535)", c.Server.Port)
+	}
+
+	if c.Server.UIHTTPPort > 0 &&
+		(c.Server.UIHTTPPort < 1024 || c.Server.UIHTTPPort > 65535 || c.Server.UIHTTPPort == c.Server.Port) {
+		return fmt.Errorf("无效的 UI HTTP 端口: %d (允许范围 1024-65535, 且不能与主端口相同)", c.Server.UIHTTPPort)
 	}
 
 	if c.Download.Timeout < 5 || c.Download.Timeout > 300 {

@@ -84,6 +84,16 @@ func main() {
 
 	if isHTTPS {
 		ulog.Infof("HTTPS 服务已在 %s 就绪", listenAddr)
+		// 可选: 额外开启明文 HTTP Web 端口, 供局域网机器免证书直接访问 Web 页面
+		if cfg.Server.UIHTTPPort > 0 {
+			uiAddr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.UIHTTPPort)
+			go func() {
+				ulog.Infof("HTTP UI 服务已在 %s 就绪 (局域网免证书访问入口)", uiAddr)
+				if err := server.ServeHTTP(uiAddr, finalHandler); err != nil {
+					ulog.Warnf("HTTP UI 服务退出: %v", err)
+				}
+			}()
+		}
 		if flags.Best {
 			go dispatcher.ProbeMirrors()
 		}
