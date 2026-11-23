@@ -23,6 +23,18 @@ type Client struct {
 	http        *http.Client
 	mu          sync.Mutex
 	AuthManager *auth.AuthManager
+
+	// authCache 缓存各镜像源首次探测到的认证参数 (realm/service),
+	// 使后续分片请求不再重复发起 GET /v2/ 探测 (每分片一次的隐藏往返开销)
+	authMu    sync.RWMutex
+	authCache map[string]authChallenge
+}
+
+// authChallenge 镜像源认证挑战参数; noAuth 表示该源 /v2/ 无需认证
+type authChallenge struct {
+	realm   string
+	service string
+	noAuth  bool
 }
 
 // New 创建一个针对镜像仓库调用优化的HTTP客户端
@@ -221,9 +233,40 @@ func (c *Client) GetBlob(ctx context.Context, base, repo, digest string) (*http.
 }
 
 
-// EnsureToken 确保特定仓库和作用域的令牌已就绪
+// getAuthChallenge 获取镜像源已缓存的认证参数
+func (c *Client) getAuthChallenge(base string) (authChallenge, bool) {
+	c.authMu.RLock()
+	defer c.authMu.RUnlock()
+	ch, ok := c.authCache[base]
+	return ch, ok
+}
+
+// setAuthChallenge 缓存镜像源认证参数 (懒初始化, 兼容多种构造函数)
+func (c *Client) setAuthChallenge(base string, ch authChallenge) {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	if c.authCache == nil {
+		c.authCache = make(map[string]authChallenge)
+	}
+	c.authCache[base] = ch
+}
+
+// EnsureToken 确保特定仓库和作用域的令牌已就绪。
+// 快速路径: 认证参数在首次探测后缓存, 令牌有效期内直接复用, 不再为每个分片
+// 重复发起 GET /v2/ 探测 (原本每分片一次额外往返, 是拖慢大镜像拉取的隐藏开销)。
+// 令牌过期/失效时由 DoWithAuth 对实际请求的 401 透明重试兕底。
 func (c *Client) EnsureToken(ctx context.Context, base, repo, scope string) (string, error) {
-	url := strings.TrimRight(base, "/") + "/v2/"
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+
+	if ch, ok := c.getAuthChallenge(base); ok {
+		if ch.noAuth {
+			return "", nil
+		}
+		return c.fetchTokenForParams(ctx, ch.realm, ch.service, repo, scope)
+	}
+
+	// 首次: 探测 /v2/ 认证挑战并缓存参数
+	url := base + "/v2/"
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -232,8 +275,16 @@ func (c *Client) EnsureToken(ctx context.Context, base, repo, scope string) (str
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		return c.FetchTokenWithOverride(ctx, resp.Header.Get("Www-Authenticate"), repo, scope)
+		hdr := resp.Header.Get("Www-Authenticate")
+		params := auth.ParseWwwAuthenticate(hdr)
+		if params["realm"] != "" {
+			c.setAuthChallenge(base, authChallenge{realm: params["realm"], service: params["service"]})
+		}
+		return c.FetchTokenWithOverride(ctx, hdr, repo, scope)
 	}
+
+	// 该镜像源无需认证
+	c.setAuthChallenge(base, authChallenge{noAuth: true})
 	return "", nil
 }
 
@@ -245,14 +296,13 @@ func (c *Client) TokenFromWwwAuthenticate(ctx context.Context, hdr string, repo 
 // FetchTokenWithOverride 解析WWW-Authenticate头并获取Token，支持显式指定的 scope
 func (c *Client) FetchTokenWithOverride(ctx context.Context, hdr string, repo string, overrideScope string) (string, error) {
 	params := auth.ParseWwwAuthenticate(hdr)
-	realm := params["realm"]
-	service := params["service"]
-	scope := params["scope"]
+	return c.fetchTokenForParams(ctx, params["realm"], params["service"], repo, overrideScope)
+}
 
-	// 优先使用显式指定的 scope
-	if overrideScope != "" {
-		scope = overrideScope
-	} else if scope == "" && repo != "" {
+// fetchTokenForParams 依据认证参数获取令牌 (统一归一化缓存 Key, 实现 Token 复用)
+func (c *Client) fetchTokenForParams(ctx context.Context, realm, service, repo, overrideScope string) (string, error) {
+	scope := overrideScope
+	if scope == "" && repo != "" {
 		scope = "repository:" + strings.TrimLeft(repo, "/") + ":pull"
 	}
 
