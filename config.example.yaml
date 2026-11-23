@@ -1,0 +1,39 @@
+server:
+    host: 0.0.0.0
+    port: 6443
+    ui_http_port: 8080                       # 局域网免证书 Web 访问端口 (0=禁用；域名 HTTPS 仍走 6443)
+    domain: "your-domain.example"            # 换成你的真实域名
+    cert_dir: ./cert
+    cert_file: your-domain.crt
+    key_file: your-domain.key
+log:
+    level: info                              # 日志级别：INFO/WARNING/ERROR/DEBUG
+    file: "/data/hubp.log"                   # 日志文件路径
+download:
+    timeout: 60                              # 下载超时时间 (秒)
+    retry_count: 2                           # 下载重试次数 (配合镜像源冷却机制, 减少在坏源上的纠缠)
+    retry_delay: 1                           # 重试延迟 (秒)
+    cache:
+        enabled: true
+        dir: ./cache                         # 缓存目录路径
+        max_size_gb: 10                      # 缓存最大容量（GB）
+        lru_enabled: true                    # LRU 缓存淘汰，达到上限时自动清理久未使用缓存
+    engine:
+        max_concurrency: 200                 # 全局最大并发下载数
+        slice_size_kb: 1024                  # 调度位图精度 (KB)
+relay:
+  source: "mirrors.json"
+  update_interval: 72
+  mirror:
+    - name: docker.io
+      enabled: true
+      chunk_size: 0                          # 每个分片大小（字节），≤0 表示启用自适应分片
+      concurrency: 50                        # 并行下载线程数
+      sentinel_image: library/nginx:alpine   # 初始镜源画像探测镜像
+      initial_probe_disabled_duration: 24    # 镜源出错熔断时间 (小时)
+    - name: ghcr.io
+      enabled: true
+      chunk_size: 0                          # 每个分片大小（字节），≤0 表示启用自适应分片
+      concurrency: 50                        # 并行下载线程数
+      sentinel_image: fatedier/frpc:v0.67.0  # 初始镜源画像探测镜像
+      initial_probe_disabled_duration: 24    # 镜源出错熔断时间 (小时)

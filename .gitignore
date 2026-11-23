@@ -38,6 +38,10 @@ cert/
 *.crt
 *.key
 config.yaml
+# 本地测速脚本与 AI 工具配置 (含个人环境信息，不入库)
+scripts/
+.qoder/
+.trae/
 # Go build artifacts
 *.exe
 .archify/
