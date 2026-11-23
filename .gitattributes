@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Shell 脚本强制 LF: CRLF 会使 shebang 变为 #!/bin/sh\r, 容器 exec 时报 no such file or directory
+*.sh text eol=lf
+Dockerfile text eol=lf
