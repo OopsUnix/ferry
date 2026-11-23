@@ -1,0 +1,10 @@
+{
+  "docker.io": [
+    "https://docker.m.daocloud.io",
+    "https://docker.1ms.run",
+    "https://docker.1panel.dev"
+  ],
+  "ghcr.io": [
+    "https://ghcr.nju.edu.cn"
+  ]
+}
